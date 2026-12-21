@@ -18,7 +18,9 @@ jobs:
         with:
           python-version: "3.12"
 
-      - run: pip install pre-commit ty
+      # Keep in step with the ty pin in pyproject.toml [dev]; an unpinned ty
+      # turns a renamed rule into a failing lint job.
+      - run: pip install pre-commit ty==0.0.54
 
       - name: Lint (ruff + ty)
         run: pre-commit run --all-files
