@@ -30,6 +30,23 @@ class CodecError(TypeError):
     """A value cannot be represented on the wire."""
 
 
+def _escape(value: Any) -> Any:
+    """Rebuild *value* so a user dict cannot be mistaken for a codec tag.
+
+    A dict that carries the reserved key is wrapped as a ``dict`` tag whose
+    value is a list of key/value pairs.  The pair list holds no tag-shaped
+    object, so the decoder rebuilds the dict instead of interpreting it.
+    Tuples are walked as lists, which is how JSON encodes them anyway.
+    """
+    if isinstance(value, dict):
+        if _TAG in value:
+            return {_TAG: "dict", "value": [[k, _escape(v)] for k, v in value.items()]}
+        return {k: _escape(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_escape(v) for v in value]
+    return value
+
+
 def _default(obj: Any) -> Any:
     if isinstance(obj, datetime):
         return {_TAG: "datetime", "value": obj.isoformat()}
@@ -38,7 +55,7 @@ def _default(obj: Any) -> Any:
     if isinstance(obj, time):
         return {_TAG: "time", "value": obj.isoformat()}
     if isinstance(obj, timedelta):
-        return {_TAG: "timedelta", "value": obj.total_seconds()}
+        return {_TAG: "timedelta", "value": [obj.days, obj.seconds, obj.microseconds]}
     if isinstance(obj, Decimal):
         return {_TAG: "decimal", "value": str(obj)}
     if isinstance(obj, UUID):
@@ -75,7 +92,8 @@ def _hook(obj: dict[str, Any]) -> Any:
         if tag == "time":
             return time.fromisoformat(value)
         if tag == "timedelta":
-            return timedelta(seconds=float(value))
+            days, seconds, microseconds = value
+            return timedelta(days=days, seconds=seconds, microseconds=microseconds)
         if tag == "decimal":
             return Decimal(value)
         if tag == "uuid":
@@ -90,7 +108,9 @@ def _hook(obj: dict[str, Any]) -> Any:
             return bytearray(base64.b64decode(value))
         if tag == "bytes":
             return base64.b64decode(value)
-    except (TypeError, ValueError) as exc:
+        if tag == "dict":
+            return {k: v for k, v in value}
+    except (TypeError, ValueError, OverflowError) as exc:
         raise CodecError(f"invalid {tag} value on the wire: {exc}") from exc
     return obj
 
@@ -101,7 +121,14 @@ def dumps(value: Any, *, max_bytes: int | None = None) -> str:
     The limit applies to tool arguments and results, not to protocol
     frames such as ``done`` that legitimately carry large captured output.
     """
-    text = json.dumps(value, default=_default)
+    try:
+        text = json.dumps(_escape(value), default=_default)
+    except CodecError:
+        raise
+    except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+        # Unencodable keys, circular references, huge ints and over-deep
+        # nesting are value problems, not tool failures.
+        raise CodecError(f"cannot encode value on the wire: {type(exc).__name__}: {exc}") from exc
     if max_bytes is not None:
         size = len(text.encode("utf-8"))
         if size > max_bytes:

@@ -8,6 +8,7 @@ and provide their own validation logic and interpreter invocation.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import signal
 import subprocess
@@ -457,8 +458,6 @@ class SubprocessRuntime(BaseRuntime):
                 "Only Python runtimes support callable namespace."
             )
 
-        import json
-
         stubs: list[str] = []
         for name, fn in namespace.items():
             doc = getattr(fn, "__doc__", None) or f"Stub for {name}"
@@ -472,6 +471,31 @@ class SubprocessRuntime(BaseRuntime):
 
         preamble = "\n".join(stubs)
         return preamble + "\n" + code
+
+
+def _codec_failure_reply(line: str, exc: CodecError) -> str | None:
+    """Return an error ``result`` for a ``call`` frame whose values do not decode.
+
+    A frame that is not valid JSON, is not a call, or carries another
+    protocol version gets no reply (``None``): only a well-formed call has a
+    child waiting on the answer.
+    """
+    try:
+        raw = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    if raw.get("type") != "call" or raw.get("protocol") != PROTOCOL_VERSION:
+        return None
+    return dumps(
+        {
+            "type": "result",
+            "protocol": PROTOCOL_VERSION,
+            "error": f"tool arguments could not be decoded: {exc}",
+            "error_kind": "codec",
+        }
+    )
 
 
 class IpcSubprocessRuntime(BaseRuntime):
@@ -621,7 +645,6 @@ class IpcSubprocessRuntime(BaseRuntime):
         Uses a background thread for readline so that timeout can be
         enforced even when the subprocess is blocked (infinite loop).
         """
-        import json
         import queue
         import time
 
@@ -693,9 +716,18 @@ class IpcSubprocessRuntime(BaseRuntime):
 
             try:
                 msg = loads(line)
-            except (json.JSONDecodeError, CodecError):
+            except json.JSONDecodeError:
                 # User code or an escaped descendant wrote to the channel.
                 # Ignore garbage rather than failing the whole cell.
+                continue
+            except CodecError as exc:
+                # The line is JSON but a tagged value in it does not decode.
+                # If it is a call, the child is blocked waiting for a reply:
+                # answer with the codec error instead of dropping the frame.
+                reply = _codec_failure_reply(line, exc)
+                if reply is not None:
+                    proc.stdin.write(reply + "\n")
+                    proc.stdin.flush()
                 continue
             if not isinstance(msg, dict):
                 continue

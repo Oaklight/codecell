@@ -1,7 +1,8 @@
 """Bootstrap script executed inside the IPC subprocess.
 
-This module is invoked as ``python -m codecell._ipc_bootstrap`` by
-:class:`IpcSubprocessRuntime`.  It receives tool specs and code over a
+:class:`IpcSubprocessRuntime` starts this module with ``python -c``, after
+putting the parent's own package root first on ``sys.path`` so the child
+runs the same protocol and codec as the parent.  It receives tool specs and code over a
 dedicated channel, builds stub functions that send IPC messages back to
 the main process for real tool execution, then runs the code via
 ``exec()``.
@@ -20,8 +21,8 @@ are encoded by :mod:`codecell._wire`; an unencodable argument or result
 raises ``CodecError`` rather than being reported as a tool failure.
 
     On error:
-    Main → Sub:  {"type": "result", "error": "ZeroDivisionError: ..."}
-    Sub → Main:  {"type": "done", "stdout": "", "stderr": "...", "rc": 1}
+    Main → Sub:  {"type": "result", "protocol": 1, "error": "ZeroDivisionError: ..."}
+    Sub → Main:  {"type": "done", "protocol": 1, "stdout": "", "stderr": "...", "rc": 1}
 
 Channel reservation
 -------------------

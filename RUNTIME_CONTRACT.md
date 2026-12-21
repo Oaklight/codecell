@@ -176,6 +176,7 @@ value cannot cross the wire is not reported as a tool failure.
 | Tool returned an unencodable value | `"cannot encode <T> on the wire; ..."` | `CodecError` — the call succeeded; its value has no wire representation |
 | Tool returned a value over the size limit | `"encoded payload is N bytes, limit is ..."` | `CodecError` |
 | Tool **arguments** cannot be encoded | no frame is sent | `CodecError` in the child before the call reaches the caller; surfaces as a child-side traceback (`return_code=1`) |
+| A `call` frame whose tagged values fail to decode in the main process | `"tool arguments could not be decoded: ..."` with `error_kind: "codec"` | `CodecError` at the call site. The frame is answered, never dropped: the child is blocked waiting for the reply |
 
 ## 5. Result codec
 
@@ -186,9 +187,10 @@ caller round-trips to the same type.
   dicts. Tuples are encoded as arrays and arrive as lists; dicts with non-string keys are
   converted by JSON.
 - Tagged values use a reserved `{"$codecell": <tag>, "value": ...}` object:
-  `datetime`/`date`/`time` → ISO 8601; `timedelta` → seconds; `Decimal`, `UUID`, `Path` →
+  `datetime`/`date`/`time` → ISO 8601; `timedelta` → `[days, seconds, microseconds]` (exact); `Decimal`, `UUID`, `Path` →
   string; `set`/`frozenset` → a list sorted by `repr` (deterministic for the same set);
-  `bytes`/`bytearray` → base64. A user dict with exactly that shape is decoded as the tag.
+  `bytes`/`bytearray` → base64. A user dict that carries the reserved `$codecell` key is wrapped as a `dict` tag on encode and rebuilt on decode, so it arrives as the same dict and never as a tagged value.
+- Values JSON cannot represent (a non-string key such as a tuple, a circular reference, an integer over the interpreter's digit limit, over-deep nesting) also raise `CodecError`, in both directions.
 - Anything else raises `CodecError`, a `TypeError` subclass exported as
   `codecell.CodecError`, with the type name and the supported alternatives. It is never
   reported as "tool failed".

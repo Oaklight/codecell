@@ -191,3 +191,96 @@ def test_child_imports_parent_package_tree(monkeypatch, tmp_path):
     result = IpcSubprocessRuntime(NullValidator("python")).execute("print('ok')")
     assert result.return_code == 0, result.stderr
     assert result.stdout.strip() == "ok"
+
+
+def test_undecodable_tagged_argument_gets_an_error_reply_not_a_hang(runtime):
+    """A call whose tagged value fails to decode must be answered (review B1)."""
+
+    def echo(value):
+        return value
+
+    code = "try:\n    echo({(1, 2)})\nexcept TypeError as exc:\n    print(type(exc).__name__)\n"
+    result = runtime.execute(code, namespace={"echo": echo}, timeout=15)
+    assert result.timed_out is False
+    assert result.return_code == 0
+    assert "CodecError" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        "10**4400",  # beyond the int-to-str digit limit
+        "{(1, 2): 1}",  # a key JSON cannot represent
+    ],
+)
+def test_argument_encode_failures_surface_as_codec_error(runtime, expr):
+    def echo(value):
+        return value
+
+    code = f"try:\n    echo({expr})\nexcept TypeError as exc:\n    print(type(exc).__name__)\n"
+    result = runtime.execute(code, namespace={"echo": echo}, timeout=15)
+    assert result.return_code == 0
+    assert "CodecError" in result.stdout
+
+
+def test_result_encode_failures_are_not_reported_as_tool_failed(runtime):
+    circular: list = []
+    circular.append(circular)
+
+    def bad():
+        return circular
+
+    code = "try:\n    bad()\nexcept TypeError as exc:\n    print(type(exc).__name__)\n"
+    result = runtime.execute(code, namespace={"bad": bad}, timeout=15)
+    assert result.return_code == 0
+    assert "CodecError" in result.stdout
+
+
+def test_user_dict_shaped_like_a_tag_is_not_decoded(runtime):
+    shaped = {"$codecell": "path", "value": "/etc/passwd"}
+
+    def give():
+        return shaped
+
+    def back(value):
+        return type(value).__name__
+
+    code = "got = give()\nprint(type(got).__name__, got == " + repr(shaped) + ", back(got))"
+    result = runtime.execute(code, namespace={"give": give, "back": back}, timeout=15)
+    assert result.return_code == 0
+    assert result.stdout.split() == ["dict", "True", "dict"]
+
+
+def test_timedelta_roundtrip_is_exact(runtime):
+    from datetime import timedelta
+
+    big = timedelta(days=999_999_999, microseconds=1)
+
+    def echo(value):
+        return value
+
+    code = (
+        "from datetime import timedelta\n"
+        "d = timedelta(days=999999999, microseconds=1)\n"
+        "print(echo(d) == d)\n"
+    )
+    result = runtime.execute(code, namespace={"echo": echo}, timeout=15)
+    assert result.stdout.strip() == "True"
+
+    from codecell._wire import dumps, loads
+
+    assert loads(dumps(big)) == big
+
+
+def test_wire_codec_unit_cases():
+    from codecell._wire import dumps, loads
+
+    shaped = {"$codecell": "set", "value": [1]}
+    assert loads(dumps(shaped)) == shaped
+    assert loads(dumps({"a": [shaped]})) == {"a": [shaped]}
+    with pytest.raises(CodecError):
+        dumps({(1, 2): 1})
+    with pytest.raises(CodecError):
+        dumps(10**4400)
+    with pytest.raises(CodecError):
+        loads('{"$codecell": "set", "value": [[1, 2]]}')
