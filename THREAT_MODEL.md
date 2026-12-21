@@ -1,8 +1,13 @@
 # Threat model and isolation guarantees
 
 Status: describes **codecell 0.2.1** as measured, the fixes targeted for 0.3.0 (issues
-#5–#8), and the design targets for the 0.4.0 container backend. Evidence for every claim below was produced by running code, not by reading
-it; the commands are in [Reproduced evidence](#reproduced-evidence).
+#5–#8), and the design targets for the 0.4.0 container backend. On top of the 0.3.0-dev
+stack, #21 adds a **supervisor/executor process boundary** for the IPC protocol channel:
+host frames are built only by a trusted supervisor that runs no user code; user code runs in
+an executor child whose only channel to the supervisor is a data-only internal protocol.
+The page keeps the pre-#21 evidence as history where it is superseded. Evidence for every claim below was produced by running code, not by reading
+it; the commands are in [Reproduced evidence](#reproduced-evidence). The #21 tests are
+CI-only and not measured locally.
 
 This document exists because the README previously advertised Python validation as
 *"Strong (AST analysis)"* and execution as *"only safe computation modules allowed"*.
@@ -47,7 +52,18 @@ and multi-language backends.
 
 codecell 0.3.0 can only claim soundness against **T0**. For **T1** it reduces accidents
 and keeps the model's *output* parseable — it does not contain a determined attempt.
-**T2** requires a container backend (0.4.0) or an external sandbox.
+With #21, **T1** code can no longer forge host protocol frames (`done`/`result`/`out`/
+`call`) on the parent channel: the supervisor owns the host fds and builds every host
+frame, and the executor has only a data-only internal channel; on Linux both processes are
+non-dumpable so `/proc/<supervisor>/fd` reopening is denied. This is one enforced property
+(protocol-channel integrity), not general containment: T1 code still shares the caller's
+uid, filesystem, network, environment, and resources; it can signal/kill the supervisor or
+parent (the host observes a failure, never a forged success); and on non-Linux platforms
+the dumpable hardening is absent. The parent process itself is not marked non-dumpable;
+same-uid `/proc`/ptrace access to the parent (governed by OS Yama/ptrace policy) may read
+caller state or inject a supervisor-bound tool result, but cannot produce a host `done`
+frame. **T2** still requires a container backend (0.4.0) or an external sandbox — same-uid
+procfs/debug access and resource isolation are not fixed by the supervisor split.
 
 ## 4. The rule this document follows
 
@@ -77,6 +93,7 @@ Anything not graded ENFORCED is not a guarantee.
 | Crash isolation | ENFORCED | Separate OS process (`subprocess.run` / `Popen`) |
 | Interpreter and global state per call | ENFORCED | Fresh interpreter per `execute()` |
 | Caller memory read | ENFORCED | Separate address space; nothing is shared or pickled into the child |
+| Protocol frame integrity (host `done`/`result`/`out`/`call`) | ENFORCED by process boundary on Linux (PARTIAL on non-Linux) | `IpcSubprocessRuntime` (#21): trusted supervisor owns host protocol fds and is the only writer of host frames; executor runs user code with only a data-only internal (`kind`) channel to the supervisor, and host-shaped frames on that channel are ignored. Linux marks both supervisor and executor non-dumpable (`PR_SET_DUMPABLE=0`). Hand-traced and covered by `tests/test_protocol_isolation.py` (CI-only, not run locally). Residuals: executor can signal/kill supervisor or parent (host sees failure, never forged success); non-Linux has no dumpable control |
 | **Returned output size** | **PARTIAL** | `truncate()` caps the returned string at 65 536 bytes + marker, but for `SubprocessRuntime` the parent holds the **whole** stream first (`capture_output=True`; measured on 0.2.1: 20 MB of stdout → parent peak RSS +57.4 MB, returned string 65 559 bytes). `IpcSubprocessRuntime` streams bounded `out` frames and stops buffering past the cap (hand-traced, not re-measured) |
 | Wall-clock bound on the **direct child** | ENFORCED, when `timeout` is set | `subprocess.run(timeout=…)` → `SIGKILL` to the direct child. The API default is `timeout=None`, which is unbounded |
 | Wall-clock bound on processes in the child's **process group** | ENFORCED on POSIX when `timeout` is set; PARTIAL on Windows | `start_new_session=True`, then `killpg(SIGTERM)` → 1 s grace → `killpg(SIGKILL)` on timeout, cancellation, and exceptions (#6). `killpg` cannot cross a session boundary: a descendant that calls `setsid()` or daemonizes escapes it and keeps running (measured: a cell that spawns `setsid sleep 300` returns in 0.08 s with the descendant alive), so the **whole tree** is not bounded; that guarantee belongs to the container row. The pidfd pin that protects against a recycled group id exists only where `os.pidfd_open` does (Linux); elsewhere teardown signals a numeric group id after the leader is reaped. Windows signals only the direct child, so grandchildren may survive |
@@ -111,6 +128,7 @@ the top grade.
 | **Timeout / kill semantics** | PARTIAL — group SIGTERM→SIGKILL on POSIX (#6); direct child only on Windows; captured output is returned | PARTIAL — same | PARTIAL — same; `stderr` is drained continuously into a bounded buffer (#5), so it cannot backpressure the child | TARGET — container stop kills the whole cgroup |
 | **Tool access** (injected namespace) | NONE — no call channel; passing `namespace` raises `NotImplementedError` | NONE — same | ADVISORY — positional/keyword calls and a JSON+tag codec (#7); each call runs with the main process's full authority, so a tool is a capability grant | TARGET — no IPC channel in the 0.4.0 design; tool access only via what the host routes in |
 | **Returned output size** | PARTIAL — `truncate()` after capture; the parent buffers the full stream first (measured: 20 MB → RSS +57.4 MB, 65 559 bytes returned) | PARTIAL — same | PARTIAL — stdout streams in bounded `out` frames and the parent stops buffering past the cap, so the parent-side bound no longer depends on output volume (design and hand-trace only; not re-measured, the 20 MB RSS figure above is the pre-streaming measurement) | TARGET — bounded at collection inside the container |
+| **Protocol frame integrity** (host `done`/`result`/`out`/`call`) | N/A — no protocol channel | N/A | ENFORCED (process boundary; Linux non-dumpable): supervisor owns host fds and builds all host frames; executor has a data-only internal channel and cannot express host `done`/`result`; residual same-uid kill/parent-proc and non-Linux dumpable gaps are stated in §3 | TARGET — supervisor outside the executor container; container boundary also closes same-uid procfs/signal gaps |
 
 Notes:
 
@@ -126,6 +144,13 @@ for a reproduced bypass.
 - Every cell in the `ContainerRuntime` column is TARGET. §5's "measured, not inferred"
   rule applies to the three shipped columns only; the container column is design intent
   for 0.4.0 and is not evidence of current behaviour.
+- The #21 supervisor/executor split adds one extra interpreter spawn per `execute()`:
+  expected order of tens of milliseconds on a typical Linux host (estimate only; not
+  measured in this environment, CI-only).
+- Protocol frame integrity is not filesystem or resource isolation: T1 code in the
+  executor still has the caller's full uid authority and can kill the same-uid supervisor
+  or parent; that terminates the call as a failure (never a forged success) and is not a
+  containment boundary. ContainerRuntime (0.4.0) remains the intended T1/T2 boundary.
 
 ## 7. Known validator bypasses
 
@@ -204,6 +229,12 @@ In PTC and in the intended agentic framework, two things protect the host:
    in the main process with the caller's authority, so the namespace *is* the capability
    grant, and it must be curated as such.
 
+The #21 supervisor/executor split adds a third, narrower property: the **protocol
+channel** is owned by a trusted supervisor process and the executed code can only send
+data frames to it. This closes protocol-frame forgery (T1) on Linux, but it is not a
+general isolation boundary and must not be cited as one; the sandbox and namespace still
+govern authority.
+
 The validator belongs to neither. Its legitimate jobs are: catching mistakes cheaply,
 keeping obviously dangerous code out of the agent's feedback loop, and giving the model a
 clear error message that steers it toward computation. It must never be cited as the
@@ -220,9 +251,11 @@ isolated; run codecell with the privileges you would give that code"*.
 | tool-call arguments, result codec, protocol version | #7 | Shipped in 0.3.0: removes the kwargs-only and non-JSON failure modes from the tool-access cell |
 | bash backend removal | #8 | Shipped in 0.3.0: deletes an ADVISORY-only surface and the namespace stub mode; shell policy stays in `bashtool` |
 | regression suite | #11 | Every reproduction in §7–§8 becomes an executable test |
+| protocol frame integrity | #21 | Implemented (CI-only, not run locally): supervisor/executor split with data-only internal channel; supervisor builds host `done`/`result`/`out`/`call`; Linux `PR_SET_DUMPABLE=0` on both processes; residual same-uid kill/parent-proc and non-Linux dumpable gaps documented in §3 |
 
 Until `ContainerRuntime` ships, the sentence to repeat in docs and reviews is:
-**codecell 0.3.0 isolates crashes, not adversaries.**
+**codecell 0.3.0 isolates crashes, not adversaries; on Linux #21 additionally prevents
+user code from forging protocol frames by moving the host writer to a supervisor process.**
 
 ## Reproduced evidence
 
