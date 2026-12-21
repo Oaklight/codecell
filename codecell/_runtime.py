@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import queue
 import signal
 import subprocess
 import sys
@@ -277,7 +278,7 @@ class Validator(ABC):
             code: Source code string.
 
         Raises:
-            ValueError: If the code contains dangerous constructs.
+            ValueError: If the code contains constructs the check rejects.
             SyntaxError: If the code cannot be parsed.
         """
         ...
@@ -311,7 +312,7 @@ class NullValidator(Validator):
 class BaseRuntime(ABC):
     """Abstract base for code execution runtimes.
 
-    Subclasses decide the isolation strategy (subprocess, container,
+    Subclasses decide the execution strategy (subprocess, container,
     etc.) and how namespace callables are made available to the
     executed code.
 
@@ -472,6 +473,168 @@ def _codec_failure_reply(line: str, exc: CodecError) -> str | None:
     )
 
 
+_TOOL_EVENT = "tool"
+_LINE_EVENT = "line"
+_EOF_EVENT = "eof"
+_QUEUE_HIGH_WATER = 256
+_TAIL_SECONDS = 1.0
+_EXIT_WAIT_SECONDS = 1.0
+
+
+class _BoundedText:
+    """Accumulate streamed stdout, keeping only what the cap can use.
+
+    Retains just over :data:`MAX_OUTPUT_BYTES` so :func:`truncate` yields
+    exactly what it would for the full stream, including the marker.
+    Later text is discarded on arrival rather than buffered.
+    """
+
+    def __init__(self) -> None:
+        self._parts: list[str] = []
+        self._kept = 0
+
+    def add(self, text: str) -> None:
+        room = MAX_OUTPUT_BYTES + 1 - self._kept
+        if room <= 0 or not text:
+            return
+        piece = text[:room]
+        self._parts.append(piece)
+        self._kept += len(piece.encode("utf-8", errors="replace"))
+
+    def text(self) -> str:
+        return truncate("".join(self._parts))
+
+
+class _ToolCall:
+    """One in-flight tool call, executed in a worker thread."""
+
+    def __init__(self, call_id: int, name: str, deadline: float | None) -> None:
+        self.call_id = call_id
+        self.name = name
+        self.deadline = deadline
+        self.reply: str | None = None
+
+
+def _send_frame(
+    proc: subprocess.Popen[Any], text: str, timeout: float | None
+) -> tuple[str, BaseException | None]:
+    """Write one frame to the child's stdin without outlasting *timeout*.
+
+    The write runs in a short-lived thread: a child that stops reading
+    would otherwise block the pipe write past the caller's deadline.  A
+    stuck writer is released when the child is killed (``BrokenPipeError``).
+
+    Returns:
+        ``("ok", None)``, ``("broken", exc)`` when the pipe is closed or
+        failed, or ``("timeout", None)`` when the write did not finish.
+    """
+    outcome: list[BaseException | None] = []
+
+    def run() -> None:
+        stdin = proc.stdin
+        try:
+            assert stdin is not None
+            stdin.write(text + "\n")
+            stdin.flush()
+        except (OSError, ValueError) as exc:
+            with contextlib.suppress(OSError, ValueError):
+                assert stdin is not None
+                stdin.close()
+            outcome.append(exc)
+        else:
+            outcome.append(None)
+
+    writer = threading.Thread(target=run, name="codecell-stdin-write", daemon=True)
+    writer.start()
+    writer.join(None if timeout is None else max(timeout, 0.0))
+    if not outcome:
+        return "timeout", None
+    if outcome[0] is None:
+        return "ok", None
+    return "broken", outcome[0]
+
+
+def _describe_exit(rc: int | None) -> str:
+    """Describe how the child ended, for a failure message."""
+    if rc is None:
+        return "was still running and was terminated"
+    if rc < 0:
+        try:
+            name = f" ({signal.Signals(-rc).name})"
+        except ValueError:
+            name = ""
+        return f"was killed by signal {-rc}{name}"
+    return f"exited with status {rc}"
+
+
+def _failure_code(rc: int | None) -> int:
+    """Return a non-zero return code for a child that ended without ``done``."""
+    return rc if rc else 1
+
+
+def _ingest_output(line: str, out: _BoundedText) -> None:
+    """Add the stdout of an ``out`` frame in *line*; ignore anything else."""
+    try:
+        msg = loads(line)
+    except (json.JSONDecodeError, CodecError, RecursionError):
+        return
+    if isinstance(msg, dict) and msg.get("type") == "out" and isinstance(msg.get("data"), str):
+        out.add(msg["data"])
+
+
+def _drain_tail(events: queue.Queue[tuple[str, Any]], out: _BoundedText) -> None:
+    """Collect output the child sent before it was killed."""
+    end = time.monotonic() + _TAIL_SECONDS
+    while True:
+        try:
+            kind, payload = events.get(timeout=max(end - time.monotonic(), 0.0))
+        except queue.Empty:
+            return
+        if kind == _EOF_EVENT:
+            return
+        if kind == _LINE_EVENT:
+            _ingest_output(payload, out)
+
+
+def _result_frame(**fields: Any) -> dict[str, Any]:
+    return {"type": "result", "protocol": PROTOCOL_VERSION, **fields}
+
+
+def _error_frame(
+    message: str, error_type: str | None = None, error_message: str | None = None
+) -> str:
+    """Encode an error ``result``.
+
+    ``error`` keeps the pre-typed ``"<Type>: <message>"`` shape for older
+    children; ``error_type`` and ``error_message`` are additive.
+    """
+    frame = _result_frame(error=message)
+    if error_type is not None:
+        frame["error_type"] = error_type
+        frame["error_message"] = error_message if error_message is not None else message
+    return dumps(frame)
+
+
+def _marker_error(error_type: str, message: str) -> str:
+    return _error_frame(f"{error_type}: {message}", error_type, message)
+
+
+def _run_tool(fn: Callable[..., Any], args: list, kwargs: dict) -> str:
+    """Call *fn* and encode the outcome as a ``result`` frame."""
+    try:
+        value = fn(*args, **kwargs)
+        return dumps(_result_frame(value=value), max_bytes=MAX_TOOL_VALUE_BYTES)
+    except CodecError as exc:
+        return dumps(_result_frame(error=str(exc), error_kind="codec"))
+    except BaseException as exc:  # noqa: BLE001 - a worker thread must always answer
+        name = type(exc).__name__
+        try:
+            detail = str(exc)
+        except BaseException:  # noqa: BLE001 - a hostile __str__ must not lose the reply
+            detail = "<unprintable exception>"
+        return _error_frame(f"{name}: {detail}", name, detail)
+
+
 class IpcSubprocessRuntime(BaseRuntime):
     """Execute code in a subprocess with namespace callables via IPC.
 
@@ -493,17 +656,25 @@ class IpcSubprocessRuntime(BaseRuntime):
     Benefits over in-process ``exec()``:
         - Crash isolation: a segfault or an uncaught exception cannot take
           down the caller
-        - A wall-clock bound on the child when ``timeout`` is passed; with
-          ``timeout=None`` an infinite loop blocks the dispatch loop
-          indefinitely, and an OOM can still reach the host OOM killer
+        - A wall-clock bound on the child when ``timeout`` is passed, also
+          while a tool call is running; with ``timeout=None`` an infinite
+          loop blocks the dispatch loop indefinitely, and an OOM can still
+          reach the host OOM killer
         - No cloudpickle needed for tools
         - Tools retain access to main-process state (connections, env)
 
-    The wire protocol (``init`` / ``call`` / ``result`` / ``done``), its
-    error semantics, and the backend compliance checklist are specified in
-    ``RUNTIME_CONTRACT.md``, which is the single source of truth.  The
-    bootstrap module docstring in ``codecell/_ipc_bootstrap.py`` repeats a
-    summary and is not authoritative.
+    Tool threads: each call runs in a worker thread so the overall
+    ``timeout`` (and the optional per-call ``tool_timeout``) can fire while
+    a slow tool is still running.  A running thread cannot be force-killed.
+    After a timeout the child is killed, but the tool function may keep
+    running to completion in the caller's process and may have side
+    effects; ``execute()`` does not wait for it.
+
+    The wire protocol (``init`` / ``call`` / ``result`` / ``out`` /
+    ``done``), its error semantics, and the backend compliance checklist
+    are specified in ``RUNTIME_CONTRACT.md``, which is the single source of
+    truth.  The bootstrap module docstring in ``codecell/_ipc_bootstrap.py``
+    repeats a summary and is not authoritative.
 
     Usage::
 
@@ -524,6 +695,8 @@ class IpcSubprocessRuntime(BaseRuntime):
         *,
         namespace: dict[str, Callable[..., Any]] | None = None,
         timeout: float | None = None,
+        max_tool_calls: int | None = None,
+        tool_timeout: float | None = None,
     ) -> CodeResult:
         """Execute code in a subprocess with IPC tool calling.
 
@@ -534,18 +707,40 @@ class IpcSubprocessRuntime(BaseRuntime):
                 Arguments and results use the codec in :mod:`codecell._wire`;
                 an unencodable value raises :class:`codecell.CodecError` at
                 the call site.
-            timeout: Maximum wall-clock seconds before kill.  ``None`` is
-                unbounded; ``0`` expires immediately.
+            timeout: Maximum wall-clock seconds before kill, including time
+                spent inside tool calls.  ``None`` is unbounded; ``0``
+                expires immediately.  On expiry the child's process group is
+                killed and the stdout and stderr received so far are
+                returned.  A tool thread still running is abandoned, not
+                stopped: it may run to completion and have side effects.
+                :attr:`CodeResult.timeout_tool` names it.
+            max_tool_calls: Maximum tool calls answered per execution.
+                Calls beyond the limit get an error reply (``ToolError``
+                with ``error_type == "ToolCallLimit"`` in the child).
+                ``None`` is unlimited.
+            tool_timeout: Maximum seconds per tool call.  On expiry the
+                child gets an error reply (``error_type == "ToolTimeout"``)
+                and continues; the tool thread is abandoned, not stopped,
+                and its late result is discarded.  ``None`` is unlimited.
 
         Returns:
-            A :class:`CodeResult` with captured output.
+            A :class:`CodeResult` with captured output.  A child that ends
+            without a ``done`` frame (``os._exit``, a fatal signal) yields a
+            non-zero ``return_code`` and a message on ``stderr``; the output
+            streamed before it ended is kept.
 
         Raises:
-            ValueError: If validation rejects the code.
+            ValueError: If validation rejects the code, or if
+                ``max_tool_calls`` or ``tool_timeout`` is negative.
             SyntaxError: If the code cannot be parsed.
             NotImplementedError: If namespace is passed for non-Python.
         """
         self._validator.validate(code)
+
+        if max_tool_calls is not None and max_tool_calls < 0:
+            raise ValueError("max_tool_calls must be >= 0 or None")
+        if tool_timeout is not None and tool_timeout < 0:
+            raise ValueError("tool_timeout must be >= 0 or None")
 
         if namespace and self.lang != "python":
             raise NotImplementedError(
@@ -575,7 +770,15 @@ class IpcSubprocessRuntime(BaseRuntime):
 
         result: CodeResult | None = None
         try:
-            result = self._dispatch_loop(proc, code, tool_docs, namespace or {}, timeout)
+            result = self._dispatch_loop(
+                proc,
+                code,
+                tool_docs,
+                namespace or {},
+                timeout,
+                max_tool_calls,
+                tool_timeout,
+            )
         finally:
             # Give the leader a bounded chance to finish its own shutdown
             # (atexit handlers), then tear down anything left in the group.
@@ -605,6 +808,7 @@ class IpcSubprocessRuntime(BaseRuntime):
             stderr=_merge_stderr(drained, clipped, result.stderr),
             return_code=result.return_code,
             timed_out=result.timed_out,
+            timeout_tool=result.timeout_tool,
         )
 
     def _dispatch_loop(
@@ -614,172 +818,255 @@ class IpcSubprocessRuntime(BaseRuntime):
         tool_docs: dict[str, str | None],
         namespace: dict[str, Callable[..., Any]],
         timeout: float | None,
+        max_tool_calls: int | None = None,
+        tool_timeout: float | None = None,
     ) -> CodeResult:
-        """Main-process dispatch loop: forward tool calls, collect results.
+        """Main-process dispatch loop: forward tool calls, collect output.
 
-        Uses a background thread for readline so that timeout can be
-        enforced even when the subprocess is blocked (infinite loop).
+        A reader thread turns the child's stdout lines into events on one
+        queue; tool worker threads post completion events to the same
+        queue.  The loop therefore blocks in a single ``get`` bounded by
+        the overall deadline and the in-flight call's own deadline, so
+        neither a busy child nor a slow tool can outlast ``timeout``.
         """
-        import queue
-        import time
-
         assert proc.stdin is not None
         assert proc.stdout is not None
-        assert proc.stderr is not None
 
-        # Send init message with tool docs for help() support
-        init_msg = dumps(
-            {"type": "init", "protocol": PROTOCOL_VERSION, "tools": tool_docs, "code": code}
-        )
-        proc.stdin.write(init_msg + "\n")
-        proc.stdin.flush()
-
-        # Background thread reads lines from subprocess stdout
-        line_queue: queue.Queue[str | None] = queue.Queue()
-
-        def _reader() -> None:
-            try:
-                for line in proc.stdout:  # ty: ignore[not-iterable]
-                    line_queue.put(line)
-            except ValueError:
-                pass  # pipe closed
-            line_queue.put(None)  # sentinel
-
-        reader_thread = threading.Thread(target=_reader, daemon=True)
-        reader_thread.start()
-
+        events: queue.Queue[tuple[str, Any]] = queue.Queue()
+        stop = threading.Event()
+        out = _BoundedText()
         deadline = time.monotonic() + timeout if timeout is not None else None
 
-        while True:
-            # Calculate remaining time for queue.get
-            if deadline:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    _terminate_group(proc)
-                    return CodeResult(
-                        stdout="",
-                        stderr="",
-                        return_code=-1,
-                        timed_out=True,
-                    )
-            else:
-                remaining = None
+        def remaining() -> float | None:
+            return None if deadline is None else deadline - time.monotonic()
 
+        def reader() -> None:
             try:
-                line = line_queue.get(timeout=remaining)
-            except queue.Empty:
-                # Timeout
-                _terminate_group(proc)
-                return CodeResult(
-                    stdout="",
-                    stderr="",
-                    return_code=-1,
-                    timed_out=True,
-                )
+                for line in proc.stdout:  # ty: ignore[not-iterable]
+                    # Backpressure: stop reading (so the child's pipe fills)
+                    # instead of queueing without bound.
+                    while events.qsize() > _QUEUE_HIGH_WATER and not stop.is_set():
+                        time.sleep(0.005)
+                    if stop.is_set():
+                        return
+                    events.put((_LINE_EVENT, line))
+            except (ValueError, OSError):
+                pass  # pipe closed
+            events.put((_EOF_EVENT, None))
 
-            if line is None:
-                # Subprocess died unexpectedly. Tear down any group members
-                # first so descendants cannot keep stderr open; the drain
-                # thread's buffer is merged in by execute().
-                _terminate_group(proc)
-                return CodeResult(
-                    stdout="",
-                    stderr="",
-                    return_code=proc.returncode if proc.returncode is not None else -1,
-                    timed_out=False,
-                )
+        def timed_out_result(tool: str | None) -> CodeResult:
+            _terminate_group(proc)
+            _drain_tail(events, out)
+            return CodeResult(
+                stdout=out.text(),
+                stderr="",
+                return_code=-1,
+                timed_out=True,
+                timeout_tool=tool,
+            )
 
+        def failure(message: str, rc: int = 1, *, eof_seen: bool = False) -> CodeResult:
+            _terminate_group(proc)
+            if not eof_seen:  # after EOF the queue holds nothing more to wait for
+                _drain_tail(events, out)
+            return CodeResult(stdout=out.text(), stderr=truncate(message), return_code=rc)
+
+        def child_ended(prefix: str = "", *, eof_seen: bool = False) -> CodeResult:
+            """The child is gone (or gone silent) without a ``done`` frame."""
             try:
-                msg = loads(line)
-            except json.JSONDecodeError:
-                # User code or an escaped descendant wrote to the channel.
-                # Ignore garbage rather than failing the whole cell.
-                continue
-            except CodecError as exc:
-                # The line is JSON but a tagged value in it does not decode.
-                # If it is a call, the child is blocked waiting for a reply:
-                # answer with the codec error instead of dropping the frame.
-                reply = _codec_failure_reply(line, exc)
-                if reply is not None:
-                    proc.stdin.write(reply + "\n")
-                    proc.stdin.flush()
-                continue
-            if not isinstance(msg, dict):
-                continue
+                rc: int | None = proc.wait(timeout=_EXIT_WAIT_SECONDS)
+            except subprocess.TimeoutExpired:
+                rc = None
+            result = failure(
+                f"{prefix}Child process {_describe_exit(rc)} without sending a result\n",
+                _failure_code(rc),
+                eof_seen=eof_seen,
+            )
+            return result
 
-            if msg.get("protocol") != PROTOCOL_VERSION:
-                _terminate_group(proc)
-                return CodeResult(
-                    stdout="",
-                    stderr=truncate(
+        def send(text: str) -> CodeResult | None:
+            """Send a frame; return a finished result if that is no longer possible."""
+            status, exc = _send_frame(proc, text, remaining())
+            if status == "ok":
+                return None
+            if status == "timeout":
+                return timed_out_result(None)
+            return child_ended(f"Could not write to the child ({type(exc).__name__}: {exc}). ")
+
+        reader_thread = threading.Thread(target=reader, name="codecell-reader", daemon=True)
+        reader_thread.start()
+
+        try:
+            init_msg = dumps(
+                {
+                    "type": "init",
+                    "protocol": PROTOCOL_VERSION,
+                    "tools": tool_docs,
+                    "code": code,
+                }
+            )
+            early = send(init_msg)
+            if early is not None:
+                return early
+
+            inflight: _ToolCall | None = None
+            calls_seen = 0
+            next_call_id = 0
+
+            while True:
+                now = time.monotonic()
+                if deadline is not None and now >= deadline:
+                    return timed_out_result(inflight.name if inflight else None)
+                if (
+                    inflight is not None
+                    and inflight.deadline is not None
+                    and now >= inflight.deadline
+                ):
+                    # Abandon the thread; its late reply is discarded
+                    # because no in-flight call carries its id any more.
+                    message = f"tool exceeded tool_timeout of {tool_timeout}s"
+                    name, inflight = inflight.name, None
+                    failed = send(_marker_error("ToolTimeout", f"{name}: {message}"))
+                    if failed is not None:
+                        return failed
+                    continue
+
+                limits = []
+                if deadline is not None:
+                    limits.append(deadline - now)
+                if inflight is not None and inflight.deadline is not None:
+                    limits.append(inflight.deadline - now)
+                try:
+                    kind, payload = events.get(timeout=max(min(limits), 0.0) if limits else None)
+                except queue.Empty:
+                    continue  # re-evaluate the deadlines at the top
+
+                if kind == _EOF_EVENT:
+                    return child_ended(eof_seen=True)
+
+                if kind == _TOOL_EVENT:
+                    if inflight is None or inflight.call_id != payload:
+                        continue  # an abandoned call finished late
+                    reply, inflight = inflight.reply, None
+                    assert reply is not None
+                    failed = send(reply)
+                    if failed is not None:
+                        return failed
+                    continue
+
+                try:
+                    msg = loads(payload)
+                except (json.JSONDecodeError, RecursionError):
+                    # User code or an escaped descendant wrote to the channel.
+                    # Ignore garbage rather than failing the whole cell.
+                    continue
+                except CodecError as exc:
+                    # The line is JSON but a tagged value in it does not decode.
+                    # If it is a call, the child is blocked waiting for a reply:
+                    # answer with the codec error instead of dropping the frame.
+                    reply = _codec_failure_reply(payload, exc)
+                    if reply is not None:
+                        failed = send(reply)
+                        if failed is not None:
+                            return failed
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+
+                if msg.get("protocol") != PROTOCOL_VERSION:
+                    return failure(
                         f"Protocol mismatch: child sent {msg.get('protocol')!r}, "
                         f"expected {PROTOCOL_VERSION}\n"
-                    ),
-                    return_code=1,
-                    timed_out=False,
-                )
+                    )
 
-            msg_type = msg.get("type")
+                msg_type = msg.get("type")
 
-            if msg_type == "done":
-                stdout = msg.get("stdout", "")
-                stderr = msg.get("stderr", "")
-                rc = msg.get("rc", 0)
-                return CodeResult(
-                    stdout=truncate(stdout if isinstance(stdout, str) else str(stdout)),
-                    stderr=truncate(stderr if isinstance(stderr, str) else str(stderr)),
-                    return_code=rc if isinstance(rc, int) else 1,
-                    timed_out=False,
-                )
+                if msg_type == "out":
+                    data = msg.get("data")
+                    if isinstance(data, str):
+                        out.add(data)
+                    continue
 
-            if msg_type == "call":
+                if msg_type == "done":
+                    # Older children put all stdout in ``done``.
+                    stdout = msg.get("stdout", "")
+                    out.add(stdout if isinstance(stdout, str) else str(stdout))
+                    stderr = msg.get("stderr", "")
+                    rc = msg.get("rc", 0)
+                    return CodeResult(
+                        stdout=out.text(),
+                        stderr=truncate(stderr if isinstance(stderr, str) else str(stderr)),
+                        return_code=rc if isinstance(rc, int) else 1,
+                        timed_out=False,
+                    )
+
+                if msg_type != "call":
+                    continue
+
+                if inflight is not None:
+                    return failure(
+                        "Protocol violation: child sent a call while another was in flight\n"
+                    )
+
                 tool_name = msg.get("tool")
                 args = msg.get("args", [])
                 kwargs = msg.get("kwargs", {})
-                if (
-                    not isinstance(tool_name, str)
-                    or not isinstance(args, list)
-                    or not isinstance(kwargs, dict)
-                ):
+                problem = None
+                if not isinstance(tool_name, str):
+                    problem = "'tool' must be a string"
+                elif not isinstance(args, list):
+                    problem = "'args' must be an array"
+                elif not isinstance(kwargs, dict):
+                    problem = "'kwargs' must be an object"
+                if problem is not None:
+                    failed = send(
+                        _marker_error("MalformedCall", f"malformed call frame: {problem}")
+                    )
+                    if failed is not None:
+                        return failed
+                    continue
+                assert isinstance(tool_name, str)
+
+                calls_seen += 1
+                if max_tool_calls is not None and calls_seen > max_tool_calls:
+                    failed = send(
+                        _marker_error(
+                            "ToolCallLimit",
+                            f"{tool_name}: max_tool_calls={max_tool_calls} exceeded",
+                        )
+                    )
+                    if failed is not None:
+                        return failed
                     continue
 
                 fn = namespace.get(tool_name)
                 if fn is None:
-                    result_msg = dumps(
-                        {
-                            "type": "result",
-                            "protocol": PROTOCOL_VERSION,
-                            "error": f"Unknown tool: {tool_name}",
-                        }
-                    )
-                else:
-                    try:
-                        result = fn(*args, **kwargs)
-                        result_msg = dumps(
-                            {
-                                "type": "result",
-                                "protocol": PROTOCOL_VERSION,
-                                "value": result,
-                            },
-                            max_bytes=MAX_TOOL_VALUE_BYTES,
-                        )
-                    except CodecError as exc:
-                        result_msg = dumps(
-                            {
-                                "type": "result",
-                                "protocol": PROTOCOL_VERSION,
-                                "error": str(exc),
-                                "error_kind": "codec",
-                            }
-                        )
-                    except Exception as exc:
-                        result_msg = dumps(
-                            {
-                                "type": "result",
-                                "protocol": PROTOCOL_VERSION,
-                                "error": f"{type(exc).__name__}: {exc}",
-                            }
-                        )
+                    failed = send(_error_frame(f"Unknown tool: {tool_name}"))
+                    if failed is not None:
+                        return failed
+                    continue
 
-                proc.stdin.write(result_msg + "\n")
-                proc.stdin.flush()
+                next_call_id += 1
+                call = _ToolCall(
+                    next_call_id,
+                    tool_name,
+                    time.monotonic() + tool_timeout if tool_timeout is not None else None,
+                )
+                inflight = call
+
+                def work(
+                    call: _ToolCall = call,
+                    fn: Callable[..., Any] = fn,
+                    args: list = args,
+                    kwargs: dict = kwargs,
+                ) -> None:
+                    try:
+                        call.reply = _run_tool(fn, args, kwargs)
+                    except BaseException as exc:  # noqa: BLE001 - never leave the call unanswered
+                        call.reply = _marker_error("ToolError", type(exc).__name__)
+                    finally:
+                        events.put((_TOOL_EVENT, call.call_id))
+
+                threading.Thread(target=work, name="codecell-tool", daemon=True).start()
+        finally:
+            stop.set()

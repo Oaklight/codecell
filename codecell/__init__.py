@@ -14,6 +14,7 @@ Quick start::
     print(result.stdout)  # "3\\n"
 """
 
+from ._errors import ToolError
 from ._runtime import (
     MAX_OUTPUT_BYTES,
     BaseRuntime,
@@ -38,6 +39,7 @@ __all__ = [
     "NullValidator",
     "PROTOCOL_VERSION",
     "SubprocessRuntime",
+    "ToolError",
     "Validator",
     "__version__",
     "truncate",
