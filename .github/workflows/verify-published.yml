@@ -1,0 +1,67 @@
+name: Verify Published
+
+# Install a published codecell version from an index (TestPyPI by default)
+# and run the repository test suite against the installed package, not the
+# source tree. Used as the pre-release gate for a candidate version.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Published version to verify (e.g. 0.3.0.dev2)"
+        required: true
+        type: string
+      index-url:
+        description: "Simple index URL that hosts the version"
+        required: false
+        type: string
+        default: "https://test.pypi.org/simple/"
+
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, python: "3.10" }
+          - { os: ubuntu-latest, python: "3.11" }
+          - { os: ubuntu-latest, python: "3.12" }
+          - { os: ubuntu-latest, python: "3.13" }
+          - { os: ubuntu-latest, python: "3.14" }
+          - { os: windows-latest, python: "3.12" }
+          - { os: macos-latest, python: "3.12" }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install published package
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+          INDEX_URL: ${{ inputs.index-url }}
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --index-url "$INDEX_URL" --extra-index-url https://pypi.org/simple/ "codecell[test]==$VERSION"
+
+      - name: Confirm installed version
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          python - <<'PY'
+          import codecell, os
+          expected = os.environ["VERSION"]
+          assert codecell.__version__ == expected, (codecell.__version__, expected)
+          print("installed", codecell.__version__, codecell.__file__)
+          PY
+
+      - name: Run tests against installed package
+        shell: bash
+        run: |
+          rm -rf verify && mkdir verify && cp -r tests verify/tests
+          cd verify
+          python -m pytest tests -v -p no:cacheprovider
