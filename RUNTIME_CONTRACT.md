@@ -25,9 +25,9 @@ Those are different things and the distinction is the whole contract.
 | Capturing the code's `stdout`, returning `stdout`/`stderr`/`rc` | shipped; `stdout` streams in bounded `out` frames and the parent stops buffering at the cap (§3); user `stderr` is drained continuously (§3) |
 | Time budget over tool calls | shipped: each call runs in a worker thread, so `timeout` fires during a slow tool; optional `max_tool_calls` and `tool_timeout` (§3.1) |
 | Protocol versioning | shipped in 0.3.0 (#7): `protocol: 1` on every frame, mismatch rejected with an actionable error |
-| Cancellation semantics | shipped in 0.3.0 (#6): group SIGTERM→SIGKILL; direct child only on Windows |
+| Cancellation semantics | shipped in 0.3.0 (#6): group SIGTERM→SIGKILL on POSIX; on Windows the supervisor's Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) kills the executor tree with it when available, fallback direct child only |
 | `stderr` drain | shipped in 0.3.0 (#5): bounded continuous drain, returned on every path |
-| Process-group cleanup | shipped in 0.3.0 (#6) on POSIX; direct child only on Windows |
+| Process-group cleanup | shipped in 0.3.0 (#6) on POSIX; on Windows supervisor Job Object kills the executor tree when available, fallback direct child only |
 | Result codec | shipped in 0.3.0 (#7): JSON plus tagged common types and a size limit; unencodable values raise `CodecError` |
 
 Rows marked *shipped* in the 0.3.0-dev column are **not** in the released 0.2.1: on the
@@ -107,22 +107,37 @@ re-encoding codec tags; each side decodes them exactly once with `codecell._wire
 preserves the codec error paths in §4 (for example an unhashable tagged set argument is
 still answered with `error_kind: "codec"` by the host).
 
-On Linux both processes call `prctl(PR_SET_DUMPABLE, 0)` (via `ctypes`, no dependency):
-the supervisor so the same-uid executor cannot open `/proc/<supervisor>/fd/<n>` and write to
-the host channel by path, and the executor so its own descendants cannot open the
-executor's data fds. Remaining same-uid limits are stated honestly: the executor can signal
+On Linux the supervisor and executor call `prctl(PR_SET_DUMPABLE, 0)` (via `ctypes` with a
+raw `syscall` fallback; the return value is checked and a Linux failure emits
+`RuntimeWarning`): the supervisor so the same-uid executor cannot open
+`/proc/<supervisor>/fd/<n>` and write to the host channel by path, and the executor so its
+own descendants cannot open the executor's data fds.  For the duration of
+`IpcSubprocessRuntime.execute()` the calling parent process is marked non-dumpable too
+(`PR_SET_DUMPABLE=0`), using a process-wide lock and refcount and restoring the prior value
+in `finally` (a failed set or restore warns and leaves the old value).  That closes the
+same-uid `/proc/<parent>/fd` reopen path while the call runs; its side effect is that the
+host process cannot write a core dump and cannot be ptrace/debugger-attached while any
+execution in that process is running.  The parent is restored when the last concurrent or
+nested call exits.  Remaining same-uid limits are stated honestly: the executor can signal
 and kill the supervisor (or the parent) — the host then sees EOF/failure and never a forged
 success; it can inspect its own `/proc/self` state; and on platforms without a dumpable
-control (non-Linux) same-uid procfs/debug inspection of the supervisor is not claimed to be
-blocked. Same-uid `/proc/<parent>/fd` access to the caller's own process is not changed by
-#21 (the parent is not made non-dumpable); where the OS ptrace policy permits it (for
-example Linux Yama `ptrace_scope=0`), the executor can read caller state and access the
-parent's descriptors, which is a same-uid residual outside the supervisor split and is not
-claimed closed without the container backend. The process separation is the enforcement
-mechanism for host frame ownership;
-`PR_SET_DUMPABLE` closes the Linux `/proc/<supervisor>` reopen path. This is not a sandbox:
-filesystem, network, environment, resources, and signal authority between same-uid
-processes remain those of the caller (see `THREAT_MODEL.md`).
+control (non-Linux) same-uid procfs/debug inspection of the supervisor or parent is not
+claimed to be blocked.  A detached descendant that outlives `execute()` can access the
+parent again after the dumpable state is restored, but the execution's protocol channel is
+already closed; that residual belongs to the container backend.  The process separation is
+the enforcement mechanism for host frame ownership; `PR_SET_DUMPABLE` closes the Linux
+`/proc/<supervisor>` and `/proc/<parent>` reopen paths. This is not a sandbox: filesystem,
+network, environment, resources, and signal authority between same-uid processes remain
+those of the caller (see `THREAT_MODEL.md`).
+
+On Windows the parent can signal only the direct child (the supervisor).  The supervisor
+creates a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and puts itself in it before
+spawning the executor (descendants inherit the job), or assigns the executor directly if
+self-assignment fails, so killing the supervisor closes the job and terminates the executor
+and its descendants; the supervisor also terminates the executor directly in its `finally`
+path on normal exit.  If Job Object creation or assignment fails, the supervisor emits a
+`RuntimeWarning` and falls back to direct-child-only termination, and executor descendants
+may survive; `SubprocessRuntime` on Windows still terminates only its direct child.
 
 Measured on the pre-#21 design (kept as regression context): newline-terminated junk through
 `sys.__stdout__`, `io.open(1)`, or `os.write(1, ...)` was discarded; a cell closing fds 3–5
@@ -133,11 +148,15 @@ Under #21 the same attacks reach only the executor's internal data writer (or fa
 write without a trailing newline coalesces with the next genuine internal frame, which is
 then dropped and reported as an executor failure (§6) — a self-DoS, not forgery.
 
-A cell that closes its own relocated data descriptors destroys its own channel and is
-reported as a failure with a bootstrap traceback (self-DoS, not forgery); `print()` remains
-the only supported output path — it is captured in the executor and relayed in `out` frames
-(§3). `sys.stdout.write()` accepts `str` only; writing `bytes` raises `TypeError` and does
-not disturb earlier output.
+A cell that closes the executor's relocated **output** data descriptor (or both relocated
+descriptors) cannot send its final frame: the executor exits with a bootstrap traceback and
+the call is reported as a failure (the supervisor synthesizes the executor-exit failure
+line; self-DoS, not forgery).  Closing only the relocated **input** descriptor is not a
+terminal failure by itself: the executor can still send its final frame, and a tool call
+made after the closure raises inside the cell (`return_code=1` with a traceback).  `print()`
+remains the only supported output path — it is captured in the executor and relayed in
+`out` frames (§3). `sys.stdout.write()` accepts `str` only; writing `bytes` raises `TypeError`
+and does not disturb earlier output.
 
 Per-call cost: each execution now spawns two interpreter processes (supervisor and
 executor) instead of one, plus the internal pipe pair and stderr forwarder thread. The extra
@@ -184,8 +203,9 @@ custom transports.
   supervisor observes the executor exit without one (then it synthesizes the same failure
   `done` wording as the old single-child runtime). A process group killed on timeout sends
   nothing more; the main process reports `timed_out=True, return_code=-1` with the stdout
-  and stderr received up to the kill (§6). An executor that exits without `final` (or a
-  destroyed internal channel) is a failure, never a success (§6).
+  and stderr received up to the kill (§6). An executor that exits without `final` (for
+  example because it closed its relocated output descriptor) is a failure, never a success
+  (§6).
 - **Streaming and the output cap.** The parent appends `out` data into a buffer that keeps
   only what the 64 KiB cap can use, then applies `truncate()` once, so the marker semantics
   are unchanged. Memory held by the parent for stdout is bounded by the cap plus at most two bytes
@@ -194,7 +214,11 @@ custom transports.
   growing the queue. The queue bound is 256 frames; each frame is bounded (an `out` frame
   carries at most 8192 characters, so up to about 48 KiB once JSON-escaped), but a frame is
   not cap-sized, so the queue is bounded by frame count, not by `MAX_OUTPUT_BYTES`. The
-  child also keeps only the last `MAX_OUTPUT_BYTES` of `done.stderr`.
+  supervisor's event queue uses the same 256-frame high-water backpressure in both its
+  host and executor readers, and both readers bound each line before queueing (2 MiB for
+  internal executor frames, `MAX_TOOL_VALUE_BYTES` + 64 KiB for host frames); an overlong
+  line is discarded through its newline instead of being buffered. The child also keeps
+  only the last `MAX_OUTPUT_BYTES` of `done.stderr`.
 - Since #7 every frame carries `protocol: 1`, and a missing or different version is
   rejected: the child emits a terminal `done` with an actionable message when `init` is
   wrong, and the parent fails the call when a child frame is wrong. Calls from user threads
@@ -212,9 +236,13 @@ custom transports.
   to make room, and if the tail alone fills the cap the head is replaced by
   `[earlier stderr truncated]`. A flood of user `stderr` therefore cannot evict the
   traceback. The cap applies to the retained payload; the marker is outside it. Because the pipe is always
-  read, a write of any size (measured: 1 MB) cannot stall the cell. The 0.2.1 behaviour was
-  the opposite: `sys.stderr.write('hello')` then `print('ok')` returned `stderr=''`, and a
-  write larger than the pipe buffer hung until the timeout.
+  read, a write of any size (measured: 1 MB) cannot stall the cell. The supervisor forwards
+  the executor's stderr through an interruptible reader; after the executor exits it drains
+  only bytes already readable for a bounded time (0.2 s) and stops, so a descendant that
+  inherited the executor's stderr write end does not delay a normal return (on Windows
+  pipes are not selectable, so the blocking forwarder is joined for 0.25 s). The 0.2.1
+  behaviour was the opposite: `sys.stderr.write('hello')` then `print('ok')` returned
+  `stderr=''`, and a write larger than the pipe buffer hung until the timeout.
 
 ### 3.1 Tool calls and the time budget
 
@@ -306,7 +334,7 @@ caller round-trips to the same type.
 | Child exits without `done` (`os._exit(n)`, EOF) | Failure: `return_code = n`, or `1` when `n` is `0`; `stderr` ends with `Child process exited with status <n> without sending a result`. `os._exit(0)` is therefore **no longer** reported as success (this fixes the former `rc=0, stdout=''` ambiguity). `stdout` is what was streamed before the exit; text still in the child's unflushed buffer is lost |
 | Fatal signal | `return_code` is the **negative** signal number (`-15` `SIGTERM`, `-9` `SIGKILL`), not a 0–255 exit status; `stderr` ends with `Child process was killed by signal <n> (<NAME>) without sending a result`; streamed `stdout` is kept. `SIGHUP` yields `-1`, which collides with the timeout sentinel — disambiguate with `timed_out` |
 | Write to the child's stdin fails (`BrokenPipeError`, `OSError`) | Failure `CodeResult` (non-zero `return_code`, message naming the error and the child's exit); `execute()` does not raise and teardown still runs. A genuine `done` already queued from the child wins over the synthetic failure, also when the child ends without EOF being seen |
-| Channel destroyed (the cell closed the relocated fds) | `return_code=1`, bootstrap traceback in `stderr`; stdout streamed before the closure is kept |
+| Channel destroyed (the cell closed the executor's relocated output fd, or both relocated fds) | `return_code=1`, executor bootstrap traceback and the supervisor's executor-exit failure line in `stderr`; stdout streamed before the closure is kept. Closing only the relocated input fd is not itself a terminal failure; a pending or later tool call raises in the cell (`return_code=1`) |
 | Protocol mismatch | `return_code=1`; the child's actionable `done.stderr` when `init` is wrong, or `"Protocol mismatch: child sent ..., expected 1"` when a child frame is wrong |
 | Malformed frame, newline-terminated | ignored when it is not a JSON object; a JSON object with a wrong or missing `protocol` fails the call as a protocol mismatch |
 | Malformed frame without a trailing newline | coalesces with the genuine `done` line, which is then dropped; the call ends at EOF as a failure (§6, child exit without `done`); stdout streamed earlier is kept. Measured before streaming, not re-measured |
@@ -314,9 +342,11 @@ caller round-trips to the same type.
 | Tool result unencodable | `CodecError` at the call site; uncaught, `return_code=1` with its traceback |
 
 A caller must treat `timed_out=True` as "the wrapper gave up", not "the work stopped":
-0.3.0 kills the process group on POSIX (#6); on Windows only the direct child is killed,
-so grandchildren may survive. A tool call that was running in the main process is not
-killed at all (§3.1).
+0.3.0 kills the process group on POSIX (#6). On Windows only the direct child (the
+supervisor) is signalled; the supervisor's Job Object with
+`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` kills the executor and its descendants when available,
+and if Job Object creation failed (fallback after a warning) grandchildren may survive. A
+tool call that was running in the main process is not killed at all (§3.1).
 
 ## 7. Backend compliance checklist
 
@@ -330,13 +360,14 @@ A new backend (`ContainerRuntime`, Wasm, remote sandbox) is contract-compliant w
 - [ ] Serializes concurrent tool calls, or rejects them with a clear error.
 - [x] Makes the host protocol channel **unreachable**, not merely hidden: the writer lives
       in a separate supervisor process and the executor inherits only a data-only internal
-      pipe (with `close_fds=True`); Linux marks both processes non-dumpable so same-uid
-      `/proc/<supervisor>/fd` reopening is denied. Residual same-uid limits (signalling the
-      supervisor/parent, non-Linux debugger access) are documented in §3 and
-      `THREAT_MODEL.md`.
+      pipe (with `close_fds=True`); Linux marks the supervisor, the executor, and the
+      calling parent (for the duration of `execute()`, refcounted and restored) non-dumpable
+      so same-uid `/proc/<supervisor>/fd` and `/proc/<parent>/fd` reopening is denied.
+      Residual same-uid limits (signalling the supervisor/parent, non-Linux debugger access,
+      Windows Job Object API failure) are documented in §3 and `THREAT_MODEL.md`.
 - [ ] Guarantees a terminal `done` frame on every exception-based exit path, including
       `SystemExit` and `KeyboardInterrupt`, and documents which exits still bypass it
-      (`os._exit`, fatal signals, a destroyed channel). An exit without `done` is reported
+      (`os._exit`, fatal signals, the executor closing its relocated output descriptor). An exit without `done` is reported
       as a failure.
 - [ ] Preserves strict `call` → `result` alternation and blocks the code until answered.
 - [ ] Distinguishes "code finished" (`done`) from "transport died" (EOF/exit) and
@@ -369,7 +400,7 @@ A new backend (`ContainerRuntime`, Wasm, remote sandbox) is contract-compliant w
 | Change | Issue | Effect on this document |
 |---|---|---|
 | Protocol channel hardening and terminal frame | #17 / #20 / #23 | §3 moved from gap to **hardened** for fd handles and `BaseException`; full enforcement was left to #21 (implemented below). The `/proc/<pid>/fd` reopen vector was the listed open residual |
-| Process-group kill on timeout/cancellation | #6 | Cancellation semantics are a defined lifecycle operation (§6, §7): group SIGTERM→SIGKILL on POSIX; direct child only on Windows |
+| Process-group kill on timeout/cancellation | #6 | Cancellation semantics are a defined lifecycle operation (§6, §7): group SIGTERM→SIGKILL on POSIX; on Windows the supervisor's Job Object kills the executor tree with it when available, else direct child only |
 | Continuous `stderr` drain | #5 | §3's `stderr` caveat becomes a guarantee: bounded buffer, returned on normal, timeout, and crash paths |
 | Protocol v1, positional args, codec, `__name__`, call lock | #7 | §3 is v1 with a version field on every frame; §4/§5 define `CodecError` and the tagged codec; concurrency is serialized by the child |
 | Bash backend and namespace stub removal | #8 | One tool-call path remains: `IpcSubprocessRuntime`. `SubprocessRuntime` rejects `namespace` with a clear error; `codecell.bash` no longer exists |
@@ -378,7 +409,7 @@ A new backend (`ContainerRuntime`, Wasm, remote sandbox) is contract-compliant w
 
 | Change | Issue | Effect on this document |
 |---|---|---|
-| Supervisor/executor split | #21 | §3 now names the process boundary: host frames are constructed only by the supervisor; executor user code has no host protocol fd and speaks a data-only internal `kind` protocol; Linux marks both processes non-dumpable. Attacks from the pre-#21 evidence (frame walking, closure cells, `/proc` fd reopen) reach only the internal channel or fail |
+| Supervisor/executor split | #21 | §3 now names the process boundary: host frames are constructed only by the supervisor; executor user code has no host protocol fd and speaks a data-only internal `kind` protocol; Linux marks supervisor, executor, and the calling parent (for the duration of `execute()`, refcounted and restored) non-dumpable; Windows uses a supervisor-owned `KILL_ON_JOB_CLOSE` Job Object for the executor tree; both supervisor readers bound line length and apply 256-frame backpressure. Attacks from the pre-#21 evidence (frame walking, closure cells, `/proc` fd reopen) reach only the internal channel or fail |
 
 ### Remaining 0.3.0 work
 
@@ -399,4 +430,4 @@ side reaches across the wire.
 
 | Change | Issue | Effect on this document |
 |---|---|---|
-| Frame integrity across a shared interpreter | #21 | Implemented: supervisor/executor split, data-only internal channel, host frames built only by the supervisor, Linux non-dumpable. Residual same-uid kill/parent-proc and non-Linux dumpable gaps are documented in §3 |
+| Frame integrity across a shared interpreter | #21 | Implemented: supervisor/executor split, data-only internal channel, host frames built only by the supervisor, Linux non-dumpable (supervisor, executor, and calling parent during `execute()`), Windows Job Object with fallback, bounded supervisor queues. Residual same-uid kill/parent-proc after restore, non-Linux dumpable gaps, and Windows Job Object API failure are documented in §3 |
