@@ -1,9 +1,10 @@
 """AST-based Python code validator.
 
-Walks the AST to detect dangerous constructs before execution.
-Unlike regex, this is immune to string-concatenation tricks,
-patterns in comments or string literals, and variable name
-false positives.
+Walks the AST to flag risky constructs before execution, so accidental
+misuse fails early with a readable error. This is an advisory lint pass,
+not a security boundary: it checks names in the source text, not what code
+can reach at runtime (see THREAT_MODEL.md, section 7.1). It does not
+contain a determined author.
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ import sys
 
 from .._runtime import Validator
 
-# Allowed import modules (safe for computation).
+# Import allow-list: modules suited to computation (advisory, not a capability restriction).
 ALLOWED_IMPORTS: frozenset[str] = frozenset(
     {
         "math",
@@ -104,7 +105,7 @@ _BLOCKED_ATTRIBUTES: dict[str, frozenset[str]] = {
 
 
 class _ASTChecker(ast.NodeVisitor):
-    """AST visitor that collects dangerous constructs."""
+    """AST visitor that collects constructs the advisory check rejects."""
 
     def __init__(self) -> None:
         self.errors: list[str] = []
@@ -147,9 +148,10 @@ class _ASTChecker(ast.NodeVisitor):
 class PythonValidator(Validator):
     """AST-based Python code validator.
 
-    Rejects dangerous constructs at the syntax level:
-    disallowed imports, blocked built-in calls, and dangerous
-    attribute access.
+    Advisory only: flags disallowed imports, blocked built-in calls, and
+    blocked attribute access by name. It catches accidents and gives the
+    model a clear error; it is bypassable (for example via ``io.open`` or
+    ``__builtins__``) and is not a sandbox.
     """
 
     @property
@@ -164,7 +166,7 @@ class PythonValidator(Validator):
         """Validate Python code via AST analysis.
 
         Raises:
-            ValueError: If the code contains dangerous constructs.
+            ValueError: If the code uses constructs the check rejects.
             SyntaxError: If the code cannot be parsed.
         """
         tree = ast.parse(code)

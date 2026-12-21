@@ -1,8 +1,8 @@
 # codecell
 
-Stateless, subprocess-isolated code execution for LLM agents. Zero dependencies.
+Stateless code execution for LLM agents, one fresh subprocess per call. Zero dependencies.
 
-> Unlike a Jupyter cell, there's no shared kernel — each call runs in a fresh subprocess with only the callables you route to it.
+> Unlike a Jupyter cell, there's no shared kernel — each call runs in a fresh subprocess, and only the callables you route to it are injected as tools.
 
 **Scope:** codecell is a small, stateless execution kernel: run one code string in a fresh subprocess, optionally expose callables as tools, and return structured output. It is not a sandbox. Read [THREAT_MODEL.md](https://github.com/Oaklight/codecell/blob/master/THREAT_MODEL.md) before executing code you would not run yourself.
 
@@ -34,7 +34,7 @@ py = SubprocessRuntime(PythonValidator())
 # Computation works
 py.execute("import math; print(math.sqrt(16))")
 
-# Code blocked by the allow-list, not by isolation
+# Rejected early by the advisory allow-list (readable error for accidental misuse; not a boundary)
 py.execute("import os; os.system('rm -rf /')")  # raises ValueError
 ```
 
@@ -56,11 +56,15 @@ bash.execute("rm -rf /")               # raises ValueError
 ```python
 from codecell import SubprocessRuntime, NullValidator
 
-unsafe = SubprocessRuntime(NullValidator("python"))
-unsafe.execute("import os; print(os.getpid())")  # runs without validation
+trusted = SubprocessRuntime(NullValidator("python"))
+trusted.execute("import os; print(os.getpid())")  # runs without validation
 ```
 
-## Security model
+## Security
+
+The subprocess gives crash isolation and a fresh interpreter per call. The validator gives early, readable errors for accidental misuse. Neither contains a determined attempt. Trust tiers (see [THREAT_MODEL.md](https://github.com/Oaklight/codecell/blob/master/THREAT_MODEL.md)): **T0**, your own trusted code, is sound; **T1**, LLM-written code that may be prompt-injected, gets accident reduction only (advisory); **T2**, hostile tenants or third-party agents, is unsupported until the 0.4.0 container backend. Run codecell with the privileges you would give the code it executes.
+
+### Guarantees by backend
 
 Guarantees are per backend and only count when the OS enforces them. Full table, adversary tiers, and the reproduced bypasses: [THREAT_MODEL.md](https://github.com/Oaklight/codecell/blob/master/THREAT_MODEL.md).
 

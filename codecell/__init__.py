@@ -1,7 +1,8 @@
-"""codecell — stateless, subprocess-isolated code execution for LLM agents.
+"""codecell — stateless code execution for LLM agents, one fresh subprocess per call.
 
 Unlike a Jupyter cell, there's no shared kernel — each call runs in a
-fresh subprocess with only the tools you inject.
+fresh subprocess with only the tools you inject. The subprocess gives
+crash isolation, not a security boundary; see THREAT_MODEL.md.
 
 Quick start::
 
