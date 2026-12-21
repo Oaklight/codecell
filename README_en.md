@@ -76,7 +76,7 @@ Guarantees are per backend and only count when the OS enforces them. Full table,
 
 | Backend | Isolates | Does not isolate |
 |---------|----------|------------------|
-| `SubprocessRuntime` | Crashes, interpreter state (fresh process), caller memory (separate address space), the child's process group on timeout/cancel (POSIX; a descendant that calls `setsid()` escapes it; direct child only on Windows) | Filesystem, network, environment, uid, resource use, output volume (the returned string is truncated at 64 KB, but the whole stream is buffered in the parent first) |
+| `SubprocessRuntime` | Crashes, interpreter state (fresh process), caller memory (separate address space), the child's process group on timeout/cancel (POSIX; a descendant that calls `setsid()` escapes it; direct child only on Windows) | Filesystem, network, environment, uid, resource use, output volume (the returned string is truncated at 64 KB; the parent drains both pipes into a buffer capped at that size) |
 | `IpcSubprocessRuntime` | Same | Same, and every tool call runs with the main process's full authority |
 | `ContainerRuntime` — **target, 0.4.0, not shipped** | Nothing yet; the design targets filesystem, network, PIDs, and resource limits | — |
 

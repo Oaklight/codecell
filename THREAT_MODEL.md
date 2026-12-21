@@ -104,9 +104,9 @@ Anything not graded ENFORCED is not a guarantee.
 | Interpreter and global state per call | ENFORCED | Fresh interpreter per `execute()` |
 | Caller memory read | ENFORCED | Separate address space; nothing is shared or pickled into the child |
 | Protocol frame integrity (host `done`/`result`/`out`/`call`) | ENFORCED by process boundary on Linux (PARTIAL on non-Linux) | `IpcSubprocessRuntime` (#21): trusted supervisor owns host protocol fds and is the only writer of host frames; executor runs user code with only a data-only internal (`kind`) channel to the supervisor, and host-shaped frames on that channel are ignored. Linux marks the supervisor, the executor, and the calling parent (during `execute()`, refcounted and restored) non-dumpable (`PR_SET_DUMPABLE=0`; return value checked, `syscall` fallback, failure warns). Hand-traced and covered by `tests/test_protocol_isolation.py` (CI-only, not run locally). Windows: supervisor-owned Job Object with `KILL_ON_JOB_CLOSE` for the executor tree; API failure warns and falls back to direct-child-only. Residuals: executor can signal/kill supervisor or parent (host sees failure, never forged success); non-Linux has no dumpable control; parent is dumpable again after `execute()` returns |
-| **Returned output size** | **PARTIAL** | `truncate()` caps the returned string at 65 536 bytes + marker, but for `SubprocessRuntime` the parent holds the **whole** stream first (`capture_output=True`; measured on 0.2.1: 20 MB of stdout → parent peak RSS +57.4 MB, returned string 65 559 bytes). `IpcSubprocessRuntime` streams bounded `out` frames and stops buffering past the cap (hand-traced, not re-measured) |
+| **Returned output size** | **PARTIAL** | `truncate()` caps the returned string at 65 536 bytes + marker. Both runtimes now stop retaining output past the cap while it streams: `SubprocessRuntime` drains its pipes through bounded buffers (0.3.1) and `IpcSubprocessRuntime` does the same with `out` frames (0.3.0). On 0.2.1 `SubprocessRuntime` held the **whole** stream first (`capture_output=True`; measured: 20 MB of stdout → parent peak RSS +57.4 MB, returned string 65 559 bytes). The bounded daemon threads are hand-traced, not re-measured |
 | Wall-clock bound on the **direct child** | ENFORCED, when `timeout` is set | `subprocess.run(timeout=…)` → `SIGKILL` to the direct child. The API default is `timeout=None`, which is unbounded |
-| Wall-clock bound on processes in the child's **process group** | ENFORCED on POSIX when `timeout` is set; PARTIAL on Windows | `start_new_session=True`, then `killpg(SIGTERM)` → 1 s grace → `killpg(SIGKILL)` on timeout, cancellation, and exceptions (#6). `killpg` cannot cross a session boundary: a descendant that calls `setsid()` or daemonizes escapes it and keeps running (measured: a cell that spawns `setsid sleep 300` returns in 0.08 s with the descendant alive), so the **whole tree** is not bounded; that guarantee belongs to the container row. The pidfd pin that protects against a recycled group id exists only where `os.pidfd_open` does (Linux); elsewhere teardown signals a numeric group id after the leader is reaped. Windows signals only the direct child; for `IpcSubprocessRuntime` that child is the supervisor, whose Job Object (`KILL_ON_JOB_CLOSE`) kills the executor tree with it when available, else (API failure, warned) executor descendants may survive |
+| Wall-clock bound on processes in the child's **process group** | ENFORCED on POSIX when `timeout` is set; PARTIAL on Windows | A new session (`start_new_session=True`, or `os.posix_spawn(..., setsid=True)` on Linux for `SubprocessRuntime`), then `killpg(SIGTERM)` → 1 s grace → `killpg(SIGKILL)` on timeout, cancellation, and exceptions (#6). `killpg` cannot cross a session boundary: a descendant that calls `setsid()` or daemonizes escapes it and keeps running (measured: a cell that spawns `setsid sleep 300` returns in 0.08 s with the descendant alive), so the **whole tree** is not bounded; that guarantee belongs to the container row. The pidfd pin that protects against a recycled group id exists only where `os.pidfd_open` does (Linux); elsewhere teardown signals a numeric group id after the leader is reaped. Windows signals only the direct child; for `IpcSubprocessRuntime` that child is the supervisor, whose Job Object (`KILL_ON_JOB_CLOSE`) kills the executor tree with it when available, else (API failure, warned) executor descendants may survive |
 | Filesystem, network, env, PID, resource limits | NONE | No namespace, seccomp, rlimit, cgroup, or uid change |
 | Code validation | ADVISORY | `ast` walk (`PythonValidator`); the `BashValidator` regex backend was removed in 0.3.0 (#8) |
 
@@ -137,7 +137,7 @@ the top grade.
 | **Resource exhaustion** | NONE — no rlimits (`Max address space`, `Max cpu time`, `Max file size` all `unlimited`; measured) | NONE | NONE | TARGET — cgroup memory/CPU/pids limits |
 | **Timeout / kill semantics** | PARTIAL — group SIGTERM→SIGKILL on POSIX (#6); direct child only on Windows; captured output is returned | PARTIAL — same | PARTIAL — same; on Windows supervisor Job Object (`KILL_ON_JOB_CLOSE`) kills the executor tree when available, fallback direct-child-only; `stderr` is drained continuously into a bounded buffer (#5), so it cannot backpressure the child | TARGET — container stop kills the whole cgroup |
 | **Tool access** (injected namespace) | NONE — no call channel; passing `namespace` raises `NotImplementedError` | NONE — same | ADVISORY — positional/keyword calls and a JSON+tag codec (#7); each call runs with the main process's full authority, so a tool is a capability grant | TARGET — no IPC channel in the 0.4.0 design; tool access only via what the host routes in |
-| **Returned output size** | PARTIAL — `truncate()` after capture; the parent buffers the full stream first (measured: 20 MB → RSS +57.4 MB, 65 559 bytes returned) | PARTIAL — same | PARTIAL — stdout streams in bounded `out` frames and the parent stops buffering past the cap, so the parent-side bound no longer depends on output volume (design and hand-trace only; not re-measured, the 20 MB RSS figure above is the pre-streaming measurement) | TARGET — bounded at collection inside the container |
+| **Returned output size** | PARTIAL — both pipes drain into buffers capped at `MAX_OUTPUT_BYTES`; on 0.2.1 the parent buffered the full stream first (measured: 20 MB → RSS +57.4 MB, 65 559 bytes returned); bounded in 0.3.1 (hand-traced, not re-measured) | PARTIAL — same | PARTIAL — stdout streams in bounded `out` frames and the parent stops buffering past the cap (design and hand-trace only; not re-measured) | TARGET — bounded at collection inside the container |
 | **Protocol frame integrity** (host `done`/`result`/`out`/`call`) | N/A — no protocol channel | N/A | ENFORCED (process boundary; Linux non-dumpable): supervisor owns host fds and builds all host frames; executor has a data-only internal channel and cannot express host `done`/`result`; parent is non-dumpable during `execute()`; Windows supervisor Job Object kills the executor tree when available; residual same-uid kill, post-`execute()` parent access, non-Linux dumpable gaps, and Windows Job Object API failure are stated in §3 | TARGET — supervisor outside the executor container; container boundary also closes same-uid procfs/signal gaps |
 
 Notes:
@@ -146,11 +146,11 @@ Notes:
 consumer, and it had drifted from `Oaklight/bashtool`. On 0.2.1 its guarantee was
 ADVISORY(regex deny list) over an otherwise identical NONE-everything runtime — see §7.2
 for a reproduced bypass.
-- Output size is PARTIAL for `SubprocessRuntime`: `truncate()` runs in the parent after
-  `capture_output=True` has buffered the entire stream (measured on 0.2.1: 20 MB of
-  stdout → parent peak RSS +57.4 MB). The cap bounds what reaches the LLM context, not what
-  reaches the parent's memory. `IpcSubprocessRuntime` bounds the parent's stdout buffer, but
-  not the child's resource use.
+- Output size is PARTIAL: the cap bounds the returned string, and since 0.3.0/0.3.1 both
+  runtimes also stop retaining bytes past the cap while they read. On 0.2.1
+  `SubprocessRuntime` buffered the entire stream first (measured: 20 MB of stdout → parent
+  peak RSS +57.4 MB); the bounded path is hand-traced and covered by the truncation and
+  lifecycle tests, not re-measured for RSS. Child-side resource use is still unlimited.
 - Every cell in the `ContainerRuntime` column is TARGET. §5's "measured, not inferred"
   rule applies to the three shipped columns only; the container column is design intent
   for 0.4.0 and is not evidence of current behaviour.
@@ -302,9 +302,9 @@ rt.execute("print(len(object.__subclasses__()), 'subclasses reachable')")
 # write anywhere the caller can (measured on /tmp)
 rt.execute("import io; io.open('/tmp/codecell-probe-write.txt', 'w').write('written')")
 
-# SubprocessRuntime: the output cap is not memory isolation; the full stream is buffered in the parent
+# 0.2.1 SubprocessRuntime: the output cap was not memory isolation; the full stream was buffered in the parent
 rt.execute("print('x' * 20_000_000)")
-# returned stdout 65 559 bytes, parent peak RSS +57.4 MB (measured)
+# returned stdout 65 559 bytes, parent peak RSS +57.4 MB (measured on 0.2.1; bounded since 0.3.1)
 
 # secrets: env is inherited and reachable through the escape
 rt.execute("print((lambda: 0).__globals__['__builtins__'].__import__('os').environ['HOME'])")
