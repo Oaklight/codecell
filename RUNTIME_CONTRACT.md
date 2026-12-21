@@ -1,6 +1,6 @@
 # Runtime contract: transport, semantics, and the wire protocol
 
-Status: describes the protocol **as implemented on `master` after #17**
+Status: describes the protocol **as implemented on this branch (#35), on top of `master` after #34**
 (`IpcSubprocessRuntime`, including the channel hardening merged in #20), and the invariants
 every future backend must satisfy. Protocol v1, positional arguments and the result codec
 shipped in 0.3.0 (#7); process-group cleanup and continuous `stderr` draining shipped in
@@ -115,7 +115,8 @@ process: #21, 0.4.0.
 Two consequences worth knowing: a cell that closes the relocated descriptors destroys its
 own channel and is reported as `return_code=1` with a bootstrap traceback and empty output
 (self-DoS, not forgery); and `print()` remains the only supported output path — it is
-captured in the child and delivered inside `done`.
+captured in the child and streamed in `out` frames (§3). `sys.stdout.write()` accepts `str` only;
+writing `bytes` raises `TypeError` and does not disturb earlier output.
 
 **Messages.** Four roles, in this order per execution:
 
@@ -130,8 +131,9 @@ Additive frames and fields on protocol v1 (the protocol number is **not** bumped
 streams captured stdout as `{"type":"out","protocol":1,"data":"<text>"}` frames, any number,
 between `init` and `done`, and always ahead of the `call` or `done` that follows the text
 they hold. Each frame carries at most 8192 characters. The child sends at most
-`MAX_OUTPUT_BYTES` + 1 bytes of stdout in total and drops the rest, so a program that prints
-without end cannot grow either side without bound. An error `result` may add `error_type` and
+`MAX_OUTPUT_BYTES` + 1 UTF-8 bytes of stdout in total (a character cut by the limit becomes
+U+FFFD, up to two bytes over) and drops the rest, so a program that prints without end cannot
+grow either side without bound. An error `result` may add `error_type` and
 `error_message` (§4). A peer that omits them still interoperates: the child falls back to the
 plain `error` string, and the parent accepts a `done` that carries all of stdout. Because the
 child bootstrap is always loaded from the parent's own package tree, the two sides of one
@@ -158,10 +160,13 @@ custom transports.
   never a success (§6).
 - **Streaming and the output cap.** The parent appends `out` data into a buffer that keeps
   only what the 64 KiB cap can use, then applies `truncate()` once, so the marker semantics
-  are unchanged. Memory held by the parent for stdout is bounded by the cap (at most a small
-  multiple of it, since the bound is applied per decoded chunk), not by how much the code
-  prints. The reader thread also stops reading when 256 frames are queued, so a flooding
-  child blocks on its pipe instead of growing the queue.
+  are unchanged. Memory held by the parent for stdout is bounded by the cap plus at most two bytes
+  (the buffer counts UTF-8 bytes), not by how much the code prints. The reader thread also
+  stops reading when 256 frames are queued, so a flooding child blocks on its pipe instead of
+  growing the queue. The queue bound is 256 frames; each frame is bounded (an `out` frame
+  carries at most 8192 characters, so up to about 48 KiB once JSON-escaped), but a frame is
+  not cap-sized, so the queue is bounded by frame count, not by `MAX_OUTPUT_BYTES`. The
+  child also keeps only the last `MAX_OUTPUT_BYTES` of `done.stderr`.
 - Since #7 every frame carries `protocol: 1`, and a missing or different version is
   rejected: the child emits a terminal `done` with an actionable message when `init` is
   wrong, and the parent fails the call when a child frame is wrong. Calls from user threads
@@ -185,7 +190,7 @@ custom transports.
 
 ### 3.1 Tool calls and the time budget
 
-Each tool call runs in a worker thread of the **main** process; the dispatch loop waits on
+Each tool call runs in a **fresh worker thread** of the **main** process; the dispatch loop waits on
 one event queue bounded by the overall `timeout` and the in-flight call's own deadline.
 
 - `timeout` is a wall-clock bound over the whole execution **including** time spent inside a
@@ -196,13 +201,19 @@ one event queue bounded by the overall `timeout` and the in-flight call's own de
   thread is abandoned: it may run to completion, may keep holding its resources, and may
   have side effects after `execute()` has returned. `execute()` does not wait for it. A late
   result is discarded. Callers that need cancellation must make the tool itself cancellable.
+- **Thread affinity.** The tool does not run on the thread that called `execute()`. The
+  `contextvars` context of that thread is copied into each call (a copy per call; writes do
+  not propagate back), so context variables such as request ids carry over. Thread-bound
+  state does not: `threading.local` values, `sqlite3` connections created with the default
+  `check_same_thread=True`, and `signal.signal` (main thread only) behave as in any other
+  thread. A tool that needs such state must create or look it up inside the call.
 - `max_tool_calls` (keyword-only, default `None`): calls beyond the limit get an error
   `result` with `error_type: "ToolCallLimit"` and are **not** executed. The child continues
   and decides what to do.
-- `tool_timeout` (keyword-only, default `None`): per-call limit. On expiry the child gets an
+- `tool_timeout` (keyword-only, default `None`): per-call limit; it must be positive, and `0` or a negative value raises `ValueError`. On expiry the child gets an
   error `result` with `error_type: "ToolTimeout"` and continues; the thread is abandoned as
   above. The overall `timeout` still applies. Neither parameter changes behaviour when it is
-  `None`.
+  `None`. A tool exception message sent to the child is truncated to 4096 bytes.
 - A `call` frame with a non-string `tool`, non-array `args` or non-object `kwargs` gets an
   error `result` with `error_type: "MalformedCall"`; it is no longer skipped, which used to
   leave the child blocked until the timeout. A second `call` while one is in flight cannot
@@ -266,7 +277,7 @@ caller round-trips to the same type.
 | Code raised `SystemExit(n)` | `return_code = n % 256` (`0` for `None`); captured output kept; no traceback. `SystemExit('msg')` → `return_code=1` with `msg` on `stderr` |
 | Child exits without `done` (`os._exit(n)`, EOF) | Failure: `return_code = n`, or `1` when `n` is `0`; `stderr` ends with `Child process exited with status <n> without sending a result`. `os._exit(0)` is therefore **no longer** reported as success (this fixes the former `rc=0, stdout=''` ambiguity). `stdout` is what was streamed before the exit; text still in the child's unflushed buffer is lost |
 | Fatal signal | `return_code` is the **negative** signal number (`-15` `SIGTERM`, `-9` `SIGKILL`), not a 0–255 exit status; `stderr` ends with `Child process was killed by signal <n> (<NAME>) without sending a result`; streamed `stdout` is kept. `SIGHUP` yields `-1`, which collides with the timeout sentinel — disambiguate with `timed_out` |
-| Write to the child's stdin fails (`BrokenPipeError`, `OSError`) | Failure `CodeResult` (non-zero `return_code`, message naming the error and the child's exit); `execute()` does not raise and teardown still runs |
+| Write to the child's stdin fails (`BrokenPipeError`, `OSError`) | Failure `CodeResult` (non-zero `return_code`, message naming the error and the child's exit); `execute()` does not raise and teardown still runs. A genuine `done` already queued from the child wins over the synthetic failure, also when the child ends without EOF being seen |
 | Channel destroyed (the cell closed the relocated fds) | `return_code=1`, bootstrap traceback in `stderr`; stdout streamed before the closure is kept |
 | Protocol mismatch | `return_code=1`; the child's actionable `done.stderr` when `init` is wrong, or `"Protocol mismatch: child sent ..., expected 1"` when a child frame is wrong |
 | Malformed frame, newline-terminated | ignored when it is not a JSON object; a JSON object with a wrong or missing `protocol` fails the call as a protocol mismatch |
@@ -304,8 +315,8 @@ A new backend (`ContainerRuntime`, Wasm, remote sandbox) is contract-compliant w
 - [ ] Implements cancellation as a lifecycle operation with defined semantics for
       in-flight calls, and terminates the whole process/container tree.
 - [ ] Never interprets tool semantics (no filtering, authorization, caching, logging).
-- [ ] Bounds every buffer the caller allocates with a ceiling that does not depend on how
-      much the executed code writes.
+- [ ] Bounds the caller's stdout and stderr buffers, and the frame queue (256 frames, each
+      frame bounded), with ceilings that do not depend on how much the executed code writes.
 - [ ] Drains both child streams continuously, so neither pipe can backpressure the child.
 - [ ] Truncates returned output consistently (64 KiB per stream).
 - [ ] Keeps failures and successes distinct in both directions: a tool failure never

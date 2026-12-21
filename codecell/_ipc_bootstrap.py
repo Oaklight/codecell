@@ -55,6 +55,7 @@ failure with the exit status or signal.
 
 from __future__ import annotations
 
+import contextlib
 import io
 import os
 import sys
@@ -68,6 +69,7 @@ from ._wire import (
     MAX_TOOL_VALUE_BYTES,
     PROTOCOL_VERSION,
     CodecError,
+    clip_utf8,
     dumps,
     loads,
 )
@@ -141,6 +143,14 @@ def _reserve_protocol_channel() -> tuple[io.TextIOWrapper, io.TextIOWrapper]:
     )
 
 
+def _tail_utf8(text: str, max_bytes: int) -> str:
+    """Keep the last *max_bytes* UTF-8 bytes of *text* (the traceback end)."""
+    encoded = text.encode("utf-8", errors="replace")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[-max_bytes:].decode("utf-8", errors="ignore")
+
+
 def _exit_code(exc: BaseException) -> int:
     """Map a caught ``BaseException`` to a process-style exit code.
 
@@ -166,8 +176,11 @@ class _StreamingStdout(io.TextIOBase):
     Text is buffered and flushed on a newline, at ``_OUT_CHUNK_CHARS``,
     and on demand.  ``close()`` is a no-op: user code may close
     ``sys.stdout`` and the output so far must still reach the caller.
-    After more than ``limit`` bytes were sent the rest is dropped; the
-    parent only needs one byte past its cap to add the truncation marker.
+    The limit counts UTF-8 bytes.  After more than ``limit`` bytes were
+    sent the rest is dropped; the parent only needs one byte past its cap
+    to add the truncation marker.  A character cut by the limit is sent as
+    U+FFFD (see :func:`codecell._wire.clip_utf8`).  Writing a non-``str``
+    raises ``TypeError`` and leaves the buffer untouched.
     """
 
     def __init__(self, send: Callable[[dict], None], limit: int) -> None:
@@ -190,6 +203,8 @@ class _StreamingStdout(io.TextIOBase):
         pass
 
     def write(self, text: str) -> int:
+        if not isinstance(text, str):
+            raise TypeError(f"write() argument must be str, not {type(text).__name__}")
         count = len(text)
         with self._lock:
             self._parts.append(text)
@@ -211,7 +226,7 @@ class _StreamingStdout(io.TextIOBase):
         room = self._limit + 1 - self._sent
         if room <= 0:
             return
-        data = data[:room]
+        data = clip_utf8(data, room)
         self._sent += len(data.encode("utf-8", errors="replace"))
         for start in range(0, len(data), _OUT_CHUNK_CHARS):
             try:
@@ -335,6 +350,9 @@ def main() -> None:
     exec_globals: dict = {"__builtins__": builtins.__dict__, "__name__": "__main__"}
     exec_globals.update(namespace)
 
+    # The tool namespace wins over this convenience name.
+    exec_globals.setdefault("ToolError", ToolError)
+
     rc = 0
     stderr_text = ""
     try:
@@ -352,7 +370,12 @@ def main() -> None:
         else:
             stderr_text = traceback.format_exc()
     finally:
-        captured_stdout.flush()
+        # A failing flush (closed channel, hostile state) must not cost the
+        # terminal frame.
+        with contextlib.suppress(BaseException):
+            captured_stdout.flush()
+        # Keep the end of stderr (the traceback), within the parent's cap.
+        stderr_text = _tail_utf8(stderr_text, MAX_OUTPUT_BYTES)
         send_to_main(
             {
                 "type": "done",

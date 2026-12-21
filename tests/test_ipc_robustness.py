@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import pickle
 import subprocess
 import sys
@@ -18,7 +19,13 @@ from codecell import (
     NullValidator,
     ToolError,
 )
+from codecell._ipc_bootstrap import _StreamingStdout
 from codecell._runtime import TRUNCATION_MARKER
+from codecell._wire import CodecError, clip_utf8, loads
+
+# Overall timeouts below are generous on purpose: they only bound the test, and
+# the assertions never depend on the child starting within a fixed time.
+_STARTUP_SLACK = 3.0
 
 
 @pytest.fixture
@@ -73,6 +80,67 @@ def test_multibyte_stdout_is_truncated_on_character_boundary(runtime):
     assert set(body) == {"é"}
 
 
+def test_multibyte_stdout_cap_counts_bytes(runtime):
+    result = runtime.execute("print('é' * 100_000)", timeout=20)
+    body = result.stdout[: -len(TRUNCATION_MARKER)]
+    assert len(body.encode()) <= MAX_OUTPUT_BYTES
+    assert len(body.encode()) >= MAX_OUTPUT_BYTES - 1
+
+
+def test_clip_utf8_counts_bytes():
+    assert clip_utf8("abc", 10) == "abc"
+    assert clip_utf8("abcdef", 4) == "abcd"
+    clipped = clip_utf8("é" * 10, 5)  # 2 bytes each: 2 whole characters + 1 cut
+    assert clipped.startswith("éé")
+    assert len(clipped.encode()) <= 5 + 2
+
+
+# ---------------------------------------------------------------------------
+# A1b: the stdout replacement in the child
+# ---------------------------------------------------------------------------
+
+
+def test_streaming_stdout_rejects_bytes_without_poisoning_state():
+    sent: list[dict] = []
+    stream = _StreamingStdout(sent.append, MAX_OUTPUT_BYTES)
+    stream.write("before\n")
+    with pytest.raises(TypeError):
+        stream.write(b"x")  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        stream.write(None)  # type: ignore[arg-type]
+    stream.write("after")
+    stream.flush()
+    assert [m["data"] for m in sent] == ["before\n", "after"]
+
+
+def test_bytes_write_in_user_code_keeps_done_frame(runtime):
+    code = (
+        "import sys\n"
+        "try:\n"
+        "    sys.stdout.write(b'x')\n"
+        "except TypeError:\n"
+        "    print('caught')\n"
+        "print('still-fine')\n"
+    )
+    result = runtime.execute(code, timeout=20)
+    assert result.return_code == 0, result.stderr
+    assert result.stdout.splitlines() == ["caught", "still-fine"]
+
+
+def test_uncaught_bytes_write_reports_traceback_not_a_lost_done(runtime):
+    result = runtime.execute("import sys\nsys.stdout.write(b'x')", timeout=20)
+    assert result.return_code == 1
+    assert "TypeError" in result.stderr
+    assert "without sending a result" not in result.stderr
+
+
+def test_child_stderr_in_done_is_bounded_tail_first(runtime):
+    result = runtime.execute("raise RuntimeError('e' * 300_000 + 'THE-END')", timeout=30)
+    assert result.return_code == 1
+    assert "THE-END" in result.stderr  # the tail (traceback end) is what survives
+    assert len(result.stderr.encode()) <= MAX_OUTPUT_BYTES + len(TRUNCATION_MARKER) + 1
+
+
 # ---------------------------------------------------------------------------
 # A2: partial output on timeout
 # ---------------------------------------------------------------------------
@@ -86,7 +154,7 @@ def test_timeout_returns_partial_stdout_and_stderr(runtime):
         "sys.stderr.flush()\n"
         "time.sleep(60)"
     )
-    result = runtime.execute(code, timeout=1.5)
+    result = runtime.execute(code, timeout=_STARTUP_SLACK)
     assert result.timed_out is True
     assert result.return_code == -1
     assert "partial-out" in result.stdout
@@ -139,22 +207,32 @@ def test_broken_pipe_on_init_returns_failure(monkeypatch, runtime):
 
 
 def test_broken_pipe_on_reply_returns_failure(monkeypatch, runtime):
+    """The child closes its stdin but keeps stdout open, so the reply write hits EPIPE.
+
+    The child stays alive (sleeping) after closing fd 0, which proves the
+    failure comes from the write, not from the child having exited.  The
+    tool sleeps 0.5 s so the close happens before the reply is written; that
+    gap is not startup-dependent, because the clock starts at the call.
+    """
     script = (
-        "import sys, json, os\n"
+        "import sys, json, os, time\n"
         "sys.stdin.readline()\n"
         "print(json.dumps({'type': 'call', 'protocol': 1, 'tool': 't',"
         " 'args': [], 'kwargs': {}}), flush=True)\n"
-        "os._exit(4)\n"
+        "os.close(0)\n"
+        "time.sleep(60)\n"
     )
     _fake_child(monkeypatch, script)
 
     def slow_tool():
-        time.sleep(0.5)  # the child is gone before the reply is written
+        time.sleep(0.5)
         return "x" * 500_000
 
-    result = runtime.execute("pass", namespace={"t": slow_tool}, timeout=10)
+    result = runtime.execute("pass", namespace={"t": slow_tool}, timeout=_STARTUP_SLACK * 3)
     assert result.return_code != 0
     assert result.timed_out is False
+    assert "Could not write to the child" in result.stderr
+    assert "was still running" in result.stderr
 
 
 def test_write_failure_still_tears_down(monkeypatch, runtime):
@@ -221,7 +299,7 @@ def test_timeout_fires_during_slow_tool(runtime):
         result = runtime.execute(
             "print('before')\nslow()\nprint('after')",
             namespace={"slow": slow},
-            timeout=1.0,
+            timeout=_STARTUP_SLACK,
         )
         elapsed = time.monotonic() - start
         assert result.timed_out is True
@@ -236,15 +314,20 @@ def test_timeout_fires_during_slow_tool(runtime):
 
 
 def test_abandoned_tool_thread_may_finish_later(runtime):
+    release = threading.Event()
     done = threading.Event()
 
     def slow():
-        time.sleep(1.5)
+        release.wait(30)
         done.set()
 
-    result = runtime.execute("slow()", namespace={"slow": slow}, timeout=0.5)
-    assert result.timed_out is True
-    assert result.timeout_tool == "slow"
+    try:
+        result = runtime.execute("slow()", namespace={"slow": slow}, timeout=_STARTUP_SLACK)
+        assert result.timed_out is True
+        assert result.timeout_tool == "slow"
+        assert not done.is_set()
+    finally:
+        release.set()
     assert done.wait(10)  # documented: the tool may run to completion
 
 
@@ -282,22 +365,27 @@ def test_tool_timeout_errors_the_call_and_child_continues(runtime):
 
 
 def test_late_result_of_abandoned_call_is_discarded(runtime):
+    """slow() times out at 0.5 s, then finishes at 0.8 s while other() is in flight.
+
+    other() runs from about 0.5 s to 1.1 s and is within tool_timeout, so its
+    own value must arrive and slow's late value must not.
+    """
+
     def slow():
-        time.sleep(1.0)
+        time.sleep(0.8)
         return "late"
 
     def other():
-        time.sleep(1.5)
+        time.sleep(0.6)
         return "other"
 
     code = "try:\n    slow()\nexcept RuntimeError:\n    pass\nprint(other())\n"
     result = runtime.execute(
-        code, namespace={"slow": slow, "other": other}, timeout=20, tool_timeout=0.3
+        code, namespace={"slow": slow, "other": other}, timeout=30, tool_timeout=0.7
     )
-    # other() also exceeds the per-call limit; the point is that slow's late
-    # result must never be delivered as other's answer.
-    assert "late" not in result.stdout
     assert result.timed_out is False
+    assert result.return_code == 0, result.stderr
+    assert result.stdout.strip() == "other"
 
 
 def test_max_tool_calls_limits_calls(runtime):
@@ -341,7 +429,10 @@ def test_limits_default_to_off(runtime):
     assert result.stdout.strip() == "30"
 
 
-@pytest.mark.parametrize("kwargs", [{"max_tool_calls": -1}, {"tool_timeout": -1.0}])
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"max_tool_calls": -1}, {"tool_timeout": -1.0}, {"tool_timeout": 0}, {"tool_timeout": 0.0}],
+)
 def test_negative_limits_are_rejected(runtime, kwargs):
     with pytest.raises(ValueError):
         runtime.execute("pass", **kwargs)
@@ -456,3 +547,62 @@ def test_unknown_tool_reply_has_no_error_type(monkeypatch, runtime):
     _fake_child(monkeypatch, script)
     result = runtime.execute("pass", timeout=10)
     assert result.stdout == "Unknown tool: nope|False"
+
+
+# ---------------------------------------------------------------------------
+# Review follow-ups: messages, context, ToolError, codec
+# ---------------------------------------------------------------------------
+
+
+def test_tool_timeout_message_does_not_repeat_the_tool_name(runtime):
+    release = threading.Event()
+
+    def slow():
+        release.wait(30)
+
+    code = (
+        "try:\n    slow()\nexcept ToolError as exc:\n    print(exc.message)\n    print(str(exc))\n"
+    )
+    try:
+        result = runtime.execute(code, namespace={"slow": slow}, timeout=30, tool_timeout=0.5)
+    finally:
+        release.set()
+    assert result.return_code == 0, result.stderr
+    message, full = result.stdout.splitlines()
+    assert "slow" not in message
+    assert full.count("slow") == 1
+
+
+def test_toolerror_is_available_without_an_import(runtime):
+    def boom():
+        raise ValueError("nope")
+
+    code = "try:\n    boom()\nexcept ToolError as exc:\n    print(exc.error_type)\n"
+    result = runtime.execute(code, namespace={"boom": boom}, timeout=20)
+    assert result.stdout.strip() == "ValueError"
+
+
+def test_huge_tool_exception_message_is_truncated(runtime):
+    def boom():
+        raise ValueError("m" * 200_000)
+
+    code = "try:\n    boom()\nexcept ToolError as exc:\n    print(len(exc.message))\n"
+    result = runtime.execute(code, namespace={"boom": boom}, timeout=20)
+    assert result.return_code == 0, result.stderr
+    assert int(result.stdout) <= 4096 + len(TRUNCATION_MARKER)
+
+
+def test_context_variables_reach_the_tool(runtime):
+    var: contextvars.ContextVar[str] = contextvars.ContextVar("codecell_test_var")
+    var.set("from-caller")
+
+    def read():
+        return var.get("missing")
+
+    result = runtime.execute("print(read())", namespace={"read": read}, timeout=20)
+    assert result.stdout.strip() == "from-caller"
+
+
+def test_bad_decimal_tag_raises_codec_error():
+    with pytest.raises(CodecError):
+        loads('{"$codecell": "decimal", "value": "not-a-number"}')
