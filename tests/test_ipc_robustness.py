@@ -182,6 +182,7 @@ def test_os_exit_code_is_kept(runtime):
     assert "status 5" in result.stderr
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGKILL is POSIX-only")
 def test_signal_kill_names_the_signal(runtime):
     code = "import os, signal\nos.kill(os.getpid(), signal.SIGKILL)"
     result = runtime.execute(code, timeout=10)

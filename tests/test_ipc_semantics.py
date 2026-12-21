@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from codecell import (
@@ -75,7 +77,7 @@ def test_results_roundtrip_codec_types(runtime):
     assert "UUID" in result.stdout
     assert "Path" in result.stdout
     assert "2026-01-02T03:04:05 90.0 1.25" in result.stdout
-    assert "12345678-1234-5678-1234-567812345678 /tmp/x" in result.stdout
+    assert f"12345678-1234-5678-1234-567812345678 {Path('/tmp/x')}" in result.stdout
     assert "True [1, 2] b'ab'" in result.stdout
 
 
