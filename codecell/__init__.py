@@ -26,7 +26,7 @@ from ._runtime import (
 from ._types import CodeResult
 from ._wire import MAX_TOOL_VALUE_BYTES, PROTOCOL_VERSION, CodecError
 
-__version__ = "0.2.1"
+__version__ = "0.3.0.dev1"
 
 __all__ = [
     "BaseRuntime",
