@@ -80,7 +80,7 @@ Anything not graded ENFORCED is not a guarantee.
 | Caller memory read | ENFORCED | Separate address space; nothing is shared or pickled into the child |
 | **Returned output size** | **PARTIAL** | `truncate()` caps the returned string at 65 536 bytes + marker, but the parent holds the **whole** stream first: `SubprocessRuntime` via `capture_output=True`, `IpcSubprocessRuntime` via a child-side `StringIO` shipped as one JSON line and buffered by the parent's reader and `json.loads`. Measured: 20 MB of stdout → parent peak RSS +57.4 MB, returned string 65 559 bytes |
 | Wall-clock bound on the **direct child** | ENFORCED, when `timeout` is set | `subprocess.run(timeout=…)` → `SIGKILL` to the direct child. The API default is `timeout=None`, which is unbounded |
-| Wall-clock bound on the process **tree** | ENFORCED on POSIX when `timeout` is set; PARTIAL on Windows | `start_new_session=True`, then `killpg(SIGTERM)` → 1 s grace → `killpg(SIGKILL)` on timeout, cancellation, and exceptions (#6). Windows signals only the direct child, so grandchildren may survive |
+| Wall-clock bound on processes in the child's **process group** | ENFORCED on POSIX when `timeout` is set; PARTIAL on Windows | `start_new_session=True`, then `killpg(SIGTERM)` → 1 s grace → `killpg(SIGKILL)` on timeout, cancellation, and exceptions (#6). `killpg` cannot cross a session boundary: a descendant that calls `setsid()` or daemonizes escapes it and keeps running (measured: a cell that spawns `setsid sleep 300` returns in 0.08 s with the descendant alive), so the **whole tree** is not bounded; that guarantee belongs to the container row. The pidfd pin that protects against a recycled group id exists only where `os.pidfd_open` does (Linux); elsewhere teardown signals a numeric group id after the leader is reaped. Windows signals only the direct child, so grandchildren may survive |
 | Filesystem, network, env, PID, resource limits | NONE | No namespace, seccomp, rlimit, cgroup, or uid change |
 | Code validation | ADVISORY | `ast` walk (`PythonValidator`) or regex (`BashValidator`) |
 
@@ -177,8 +177,8 @@ the grandchild (pid recorded by the cell itself) still running.
 was blocked on a full pipe the whole time.
 
 Consequence for agents: a timeout tells you the wrapper gave up, **not** that the work
-stopped. Do not treat `timed_out=True` as "the host is clean". The process tree is torn
-down on POSIX by #6 (direct child only on Windows), and `stderr` can no longer
+stopped. Do not treat `timed_out=True` as "the host is clean". The child's process group is
+torn down on POSIX by #6 (a `setsid()` descendant escapes it; direct child only on Windows), and `stderr` can no longer
 backpressure the cell (#5). Neither is a validator concern.
 
 Measured on the stacked #5/#6 branch: a cell writing 1 MB to `stderr` and then
@@ -216,7 +216,7 @@ isolated; run codecell with the privileges you would give that code"*.
 |---|---|---|
 | Container backend | 0.4.0 / `ContainerRuntime` | The only backend permitted to claim T1/T2 isolation; each TARGET cell becomes ENFORCED only after it is measured |
 | `stderr` drain | #5 | Shipped in 0.3.0: removes the backpressure hang from the timeout/kill row and returns captured `stderr` on normal, timeout, and crash paths |
-| process-group kill on timeout and cancellation | #6 | Shipped in 0.3.0: the timeout/kill row is tree-bounded on POSIX; Windows remains direct-child-only |
+| process-group kill on timeout and cancellation | #6 | Shipped in 0.3.0: the timeout/kill row is bounded for the child's process group on POSIX (a `setsid()` descendant escapes it); Windows remains direct-child-only |
 | tool-call arguments, result codec, protocol version | #7 | Removes the kwargs-only and non-JSON failure modes from the tool-access cell |
 | bash backend removal | #8 | Deletes an ADVISORY-only surface, and the allow-list confusion that came with it |
 | regression suite | #11 | Every reproduction in §7–§8 becomes an executable test |

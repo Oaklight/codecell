@@ -46,6 +46,43 @@ def truncate(text: str, max_bytes: int = MAX_OUTPUT_BYTES) -> str:
     return truncated + TRUNCATION_MARKER
 
 
+#: Prefix for stderr whose drained head was dropped to keep the in-band tail.
+HEAD_DROPPED_MARKER = "[earlier stderr truncated]\n"
+
+
+def _byte_len(text: str) -> int:
+    return len(text.encode("utf-8", errors="replace"))
+
+
+def _merge_stderr(head: str, head_clipped: bool, tail: str) -> str:
+    """Compose drained user stderr (*head*) with the in-band *tail*.
+
+    The tail carries the traceback or ``SystemExit`` message, the part a
+    reader needs most, so it is kept whole and the head gives way.  A
+    newline separates them when the head does not end with one, so a line
+    starting with ``Traceback`` stays recognisable.
+
+    Args:
+        head: Stderr drained from the pipe (at most ``MAX_OUTPUT_BYTES``).
+        head_clipped: Whether bytes after *head* were dropped by the drain.
+        tail: The ``stderr`` field of the terminal frame.
+
+    Returns:
+        The combined text.  As elsewhere, the cap applies to the retained
+        payload; a marker is added outside it.
+    """
+    if not tail:
+        return truncate(head + (TRUNCATION_MARKER if head_clipped else ""))
+    sep = "" if not head or head.endswith("\n") else "\n"
+    if not head_clipped and _byte_len(head) + len(sep) + _byte_len(tail) <= MAX_OUTPUT_BYTES:
+        return head + sep + tail
+    room = MAX_OUTPUT_BYTES - _byte_len(tail) - len(sep)
+    if room <= 0:
+        return HEAD_DROPPED_MARKER + tail
+    kept = head.encode("utf-8", errors="replace")[:room].decode("utf-8", errors="ignore")
+    return kept + TRUNCATION_MARKER + "\n" + tail
+
+
 _IS_POSIX = os.name == "posix"
 _GRACE_SECONDS = 1.0
 _ATEXIT_SECONDS = 2.0
@@ -537,12 +574,9 @@ class IpcSubprocessRuntime(BaseRuntime):
         drained, clipped = drain.snapshot()
         if not drained and not clipped:
             return result
-        combined = drained + result.stderr
-        if clipped:
-            combined += TRUNCATION_MARKER
         return CodeResult(
             stdout=result.stdout,
-            stderr=truncate(combined),
+            stderr=_merge_stderr(drained, clipped, result.stderr),
             return_code=result.return_code,
             timed_out=result.timed_out,
         )
