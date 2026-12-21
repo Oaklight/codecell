@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "codecell"
 dynamic = ["version"]
-description = "Stateless, subprocess-isolated code execution for LLM agents"
+description = "Stateless code execution for LLM agents, one fresh subprocess per call"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
