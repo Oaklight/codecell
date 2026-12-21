@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import errno
 import json
 import os
 import queue
+import select
 import signal
 import subprocess
 import sys
@@ -100,6 +102,11 @@ _IS_POSIX = os.name == "posix"
 _GRACE_SECONDS = 1.0
 _ATEXIT_SECONDS = 2.0
 _REAP_SECONDS = 5.0
+#: Time a pipe drain gets to reach EOF after the group is torn down.
+_DRAIN_GRACE_SECONDS = 0.25
+#: Bound on a stopped drain's poll loop (and on the final join).
+_DRAIN_JOIN_SECONDS = 1.0
+_DRAIN_POLL_MS = 50
 
 
 def _spawn_kwargs() -> dict[str, Any]:
@@ -276,36 +283,51 @@ def _terminate_group(proc: subprocess.Popen[Any], grace: float = _GRACE_SECONDS)
         raise interrupted
 
 
-def _as_text(value: str | bytes | None) -> str:
-    """Decode a communicate() payload, which is bytes on timeout."""
-    if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
-    return value or ""
-
-
-class _StderrDrain:
-    """Continuously drain a child's stderr into a bounded buffer.
+class _PipeDrain:
+    """Continuously drain a child pipe into a bounded buffer.
 
     The pipe must be read even when the caller does not want the bytes:
     once the OS pipe buffer fills, the child blocks in ``write``.  Only
     the first :data:`MAX_OUTPUT_BYTES` are retained; the remainder is
     drained and discarded.
+
+    ``stop()`` ends the reader on POSIX without waiting for EOF, so a
+    process outside the killed group that still holds the write end cannot
+    stall teardown.  Bytes already in the pipe are read before the reader
+    exits.  On platforms without ``select.poll`` the read stays blocking
+    and ``stop()`` takes effect after the next chunk or EOF.
     """
 
-    def __init__(self, stream: Any) -> None:
-        self._fd = stream.fileno()
+    def __init__(self, source: Any, name: str = "codecell-stderr-drain") -> None:
+        self._fd: int | None = source if isinstance(source, int) else source.fileno()
+        self._source = source
         self._buffer = bytearray()
         self._total = 0
         self._lock = threading.Lock()
-        self._thread = threading.Thread(
-            target=self._run, name="codecell-stderr-drain", daemon=True
-        )
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name=name, daemon=True)
 
     def start(self) -> None:
         self._thread.start()
 
+    def stop(self) -> None:
+        """Ask the reader to finish once the pipe has no more ready bytes."""
+        self._stop.set()
+
     def join(self, timeout: float) -> None:
         self._thread.join(timeout)
+
+    def close(self) -> None:
+        """Close the underlying pipe or stream after the reader has exited."""
+        fd, self._fd = self._fd, None
+        if fd is None:
+            return
+        if isinstance(self._source, int):
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        else:
+            with contextlib.suppress(Exception):
+                self._source.close()
 
     def snapshot(self) -> tuple[str, bool]:
         """Return the retained text and whether later bytes were dropped."""
@@ -314,10 +336,42 @@ class _StderrDrain:
             total = self._total
         return raw.decode("utf-8", errors="replace"), total > len(raw)
 
+    def text(self) -> str:
+        """Return the retained text with the truncation marker when clipped."""
+        text, clipped = self.snapshot()
+        if _byte_len(text) > MAX_OUTPUT_BYTES:
+            return truncate(text)
+        return text + (TRUNCATION_MARKER if clipped else "")
+
     def _run(self) -> None:
-        while True:
+        fd = self._fd
+        if fd is None:
+            return
+        poller = None
+        if _IS_POSIX and hasattr(select, "poll"):
             try:
-                chunk = os.read(self._fd, 65_536)
+                poller = select.poll()
+                poller.register(fd, select.POLLIN)
+            except (OSError, ValueError):
+                poller = None
+        after_stop = 0
+        while True:
+            stopping = self._stop.is_set()
+            if poller is not None:
+                try:
+                    ready = poller.poll(0 if stopping else _DRAIN_POLL_MS)
+                except OSError:
+                    return
+                if not ready:
+                    if stopping:
+                        return
+                    continue
+            elif stopping:
+                # No poll on this platform: the read below is already
+                # blocking, so the stop can only be honoured after it wakes.
+                pass
+            try:
+                chunk = os.read(fd, 65_536)
             except OSError:
                 return
             if not chunk:
@@ -327,6 +381,109 @@ class _StderrDrain:
                 room = MAX_OUTPUT_BYTES - len(self._buffer)
                 if room > 0:
                     self._buffer.extend(chunk[:room])
+            if stopping:
+                after_stop += 1
+                if after_stop >= 8:
+                    return
+
+
+class _PosixSpawnedProcess:
+    """Minimal ``Popen``-like handle for a process started with posix_spawn.
+
+    ``os.posix_spawn`` keeps the fast path ``subprocess.Popen`` loses when
+    ``start_new_session=True`` is passed.  A waiter thread reaps the child
+    so ``wait(timeout)`` can follow the caller's deadline.
+    """
+
+    def __init__(self, argv: list[str], pid: int, stdout_fd: int, stderr_fd: int) -> None:
+        self.args = argv
+        self.pid = pid
+        self.stdout_fd = stdout_fd
+        self.stderr_fd = stderr_fd
+        self.returncode: int | None = None
+        self._done = threading.Event()
+        self._waiter: threading.Thread | None = None
+
+    def start_waiter(self) -> None:
+        """Start reaping the child; call after the pidfd pin is opened."""
+        self._waiter = threading.Thread(target=self._wait, name="codecell-wait", daemon=True)
+        self._waiter.start()
+
+    def _wait(self) -> None:
+        try:
+            while True:
+                try:
+                    _, status = os.waitpid(self.pid, 0)
+                    break
+                except InterruptedError:
+                    continue
+        except ChildProcessError:
+            self.returncode = 1
+        else:
+            self.returncode = os.waitstatus_to_exitcode(status)
+        self._done.set()
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def wait(self, timeout: float | None = None) -> int:
+        if timeout is None:
+            self._done.wait()
+        elif not self._done.wait(timeout):
+            raise subprocess.TimeoutExpired(self.args, timeout)
+        if self._waiter is not None:
+            self._waiter.join()
+        assert self.returncode is not None
+        return self.returncode
+
+
+def _posix_spawn_session(argv: list[str]) -> _PosixSpawnedProcess | None:
+    """Start *argv* in a new session with stdout/stderr pipes via posix_spawn.
+
+    Returns ``None`` when the fast path is unavailable, so the caller falls
+    back to ``subprocess.Popen``.  ``setsid=True`` gives the same process
+    group layout as ``Popen(start_new_session=True)``.
+    """
+    if not (
+        sys.platform.startswith("linux")
+        and hasattr(os, "posix_spawn")
+        and os.path.dirname(argv[0])
+    ):
+        return None
+    out_r, out_w = os.pipe()
+    err_r, err_w = os.pipe()
+    # Close the read ends first: if a parent fd was closed, a pipe end can
+    # land on 1 or 2 and must not later close a freshly dup2'd target.
+    actions: list[tuple[Any, ...]] = [
+        (os.POSIX_SPAWN_CLOSE, out_r),
+        (os.POSIX_SPAWN_CLOSE, err_r),
+        (os.POSIX_SPAWN_DUP2, out_w, 1),
+        (os.POSIX_SPAWN_DUP2, err_w, 2),
+    ]
+    if hasattr(os, "POSIX_SPAWN_CLOSEFROM"):
+        actions.append((os.POSIX_SPAWN_CLOSEFROM, 3))
+    restore = tuple(
+        getattr(signal, name) for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ") if hasattr(signal, name)
+    )
+    try:
+        pid = os.posix_spawn(
+            argv[0],
+            argv,
+            dict(os.environ),
+            file_actions=actions,
+            setsid=True,
+            setsigdef=restore,
+        )
+    except OSError as exc:
+        for fd in (out_r, out_w, err_r, err_w):
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        if exc.errno in (errno.ENOSYS, getattr(errno, "ENOTSUP", errno.ENOSYS)):
+            return None
+        raise
+    os.close(out_w)
+    os.close(err_w)
+    return _PosixSpawnedProcess(argv, pid, out_r, err_r)
 
 
 class Validator(ABC):
@@ -484,47 +641,67 @@ class SubprocessRuntime(BaseRuntime):
                 "IpcSubprocessRuntime for namespace injection."
             )
 
-        proc = subprocess.Popen(
-            [*self._validator.interpreter, code],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            **_spawn_kwargs(),
-        )
+        argv = [*self._validator.interpreter, code]
+        spawned = _posix_spawn_session(argv)
+        popen: subprocess.Popen[Any] | None = None
+        if spawned is not None:
+            proc: Any = spawned
+            stdout_fd = spawned.stdout_fd
+            stderr_fd = spawned.stderr_fd
+        else:
+            popen = subprocess.Popen(
+                argv,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                **_spawn_kwargs(),
+            )
+            proc = popen
+            assert popen.stdout is not None and popen.stderr is not None
+            stdout_fd = popen.stdout.fileno()
+            stderr_fd = popen.stderr.fileno()
+
+        out = _PipeDrain(stdout_fd, name="codecell-stdout-drain")
+        err = _PipeDrain(stderr_fd, name="codecell-stderr-drain")
+        out.start()
+        err.start()
         pidfd = _pin_pidfd(proc.pid)
+        if isinstance(proc, _PosixSpawnedProcess):
+            proc.start_waiter()
         timed_out = False
         try:
             try:
-                stdout, stderr = proc.communicate(timeout=timeout)
+                proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
                 timed_out = True
-                _terminate_group(proc)
-                # communicate() keeps its buffer across calls: the retry
-                # returns everything already read, so it supersedes (not
-                # extends) the TimeoutExpired payload.
-                try:
-                    stdout, stderr = proc.communicate(timeout=_REAP_SECONDS)
-                except subprocess.TimeoutExpired as drain_exc:
-                    stdout, stderr = drain_exc.stdout, drain_exc.stderr
-                return CodeResult(
-                    stdout=truncate(_as_text(stdout)),
-                    stderr=truncate(_as_text(stderr)),
-                    return_code=-1,
-                    timed_out=True,
-                )
-            return CodeResult(
-                stdout=truncate(_as_text(stdout)),
-                stderr=truncate(_as_text(stderr)),
-                return_code=proc.returncode,
-                timed_out=False,
-            )
         finally:
             try:
-                if not timed_out:
-                    # Kill descendants that outlived the leader.
+                try:
                     _terminate_group(proc)
+                finally:
+                    for drain in (out, err):
+                        drain.join(_DRAIN_GRACE_SECONDS)
+                    for drain in (out, err):
+                        drain.stop()
+                    for drain in (out, err):
+                        drain.join(_DRAIN_JOIN_SECONDS)
+                        drain.close()
+                    if popen is not None:
+                        for stream in (popen.stdout, popen.stderr):
+                            if stream is not None:
+                                with contextlib.suppress(Exception):
+                                    stream.close()
             finally:
                 _close_fd(pidfd)
+
+        stdout = out.text()
+        stderr = err.text()
+        return_code = -1 if timed_out else int(proc.returncode)
+        return CodeResult(
+            stdout=stdout,
+            stderr=stderr,
+            return_code=return_code,
+            timed_out=timed_out,
+        )
 
 
 def _codec_failure_reply(line: str, exc: CodecError) -> str | None:
@@ -894,7 +1071,7 @@ class IpcSubprocessRuntime(BaseRuntime):
             )
             pidfd = _pin_pidfd(proc.pid)
             assert proc.stderr is not None
-            drain = _StderrDrain(proc.stderr)
+            drain = _PipeDrain(proc.stderr)
             drain.start()
 
             result: CodeResult | None = None
@@ -915,16 +1092,25 @@ class IpcSubprocessRuntime(BaseRuntime):
                 # exception that brought us here (e.g. KeyboardInterrupt) is
                 # still in flight.
                 try:
-                    with contextlib.suppress(subprocess.TimeoutExpired):
-                        proc.wait(timeout=_ATEXIT_SECONDS)
+                    # On cancellation the child is torn down at once; the
+                    # atexit window only helps a child that is finishing.
+                    if result is not None:
+                        with contextlib.suppress(subprocess.TimeoutExpired):
+                            proc.wait(timeout=_ATEXIT_SECONDS)
                 finally:
                     try:
                         _terminate_group(proc)
                     finally:
                         try:
                             # Descendants may have inherited stderr; only after
-                            # the group is gone is EOF guaranteed.
-                            drain.join(_REAP_SECONDS)
+                            # the group is gone is EOF guaranteed.  An escaped
+                            # descendant can hold the pipe open, so the wait
+                            # is bounded and the drain is stopped afterwards.
+                            try:
+                                drain.join(_DRAIN_GRACE_SECONDS)
+                            finally:
+                                drain.stop()
+                                drain.join(_DRAIN_JOIN_SECONDS)
                         finally:
                             _close_fd(pidfd)
 

@@ -339,6 +339,7 @@ caller round-trips to the same type.
 | Malformed frame, newline-terminated | ignored when it is not a JSON object; a JSON object with a wrong or missing `protocol` fails the call as a protocol mismatch |
 | Malformed frame without a trailing newline | coalesces with the genuine `done` line, which is then dropped; the call ends at EOF as a failure (§6, child exit without `done`); stdout streamed earlier is kept. Measured before streaming, not re-measured |
 | Tool failed | `return_code=1`, `ToolError` traceback in `stderr` |
+| Descendant keeps the child's `stdout`/`stderr` open after the child exits | `SubprocessRuntime` follows the child's own exit instead of waiting for pipe EOF, kills the child's group, then reads what the pipe already holds through bounded buffers. An in-group descendant holding a pipe no longer turns a normal return into `timed_out=True`; an escaped descendant holding it open does not stall the call past the short drain wait (`_DRAIN_GRACE_SECONDS`). Non-UTF-8 bytes on either pipe decode to U+FFFD instead of raising |
 | Tool result unencodable | `CodecError` at the call site; uncaught, `return_code=1` with its traceback |
 
 A caller must treat `timed_out=True` as "the wrapper gave up", not "the work stopped":

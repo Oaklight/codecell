@@ -217,3 +217,89 @@ def test_stderr_inheriting_grandchild_does_not_delay_normal_return(tmp_path):
         if os.path.exists(pidfile):
             with open(pidfile) as fh:
                 _cleanup(int(fh.read()))
+
+
+def test_subprocess_descendant_holding_pipes_returns_normally(tmp_path):
+    """A finished child must not look like a timeout when a descendant holds its pipes."""
+    pidfile = str(tmp_path / "pid")
+    runtime = _runtime("subprocess")
+    code = (
+        "import subprocess, sys\n"
+        "p = subprocess.Popen(\n"
+        "    [sys.executable, '-c', 'import time; time.sleep(60)']\n"
+        ")\n"
+        f"open({pidfile!r}, 'w').write(str(p.pid))\n"
+        "sys.stderr.write('before-exit\\n')\n"
+        "sys.stderr.flush()\n"
+        "print('ok')\n"
+    )
+    try:
+        start = time.monotonic()
+        result = runtime.execute(code, timeout=10)
+        elapsed = time.monotonic() - start
+        assert result.timed_out is False
+        assert result.return_code == 0, result.stderr
+        assert result.stdout.strip() == "ok"
+        assert "before-exit" in result.stderr
+        assert elapsed < 2.0, f"normal return took {elapsed:.2f}s"
+        pid = _read_pid(pidfile)
+        assert _wait_gone(pid), f"grandchild {pid} survived a normal return"
+    finally:
+        if os.path.exists(pidfile):
+            with open(pidfile) as fh:
+                _cleanup(int(fh.read()))
+
+
+@pytest.mark.parametrize("kind", ["subprocess", "ipc"])
+def test_escaped_stderr_holder_does_not_stall_return(kind, tmp_path):
+    """A setsid descendant holding the pipes open must not cost the full join budget."""
+    pidfile = str(tmp_path / "pid")
+    runtime = _runtime(kind)
+    code = (
+        "import subprocess, sys\n"
+        "p = subprocess.Popen(\n"
+        "    [sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+        "    start_new_session=True,\n"
+        ")\n"
+        f"open({pidfile!r}, 'w').write(str(p.pid))\n"
+        "sys.stderr.write('before-exit\\n')\n"
+        "sys.stderr.flush()\n"
+        "print('ok')\n"
+    )
+    try:
+        start = time.monotonic()
+        result = runtime.execute(code, timeout=10)
+        elapsed = time.monotonic() - start
+        assert result.timed_out is False
+        assert result.return_code == 0, result.stderr
+        assert result.stdout.strip() == "ok"
+        assert "before-exit" in result.stderr
+        assert elapsed < 2.0, f"return took {elapsed:.2f}s with an escaped stderr holder"
+    finally:
+        if os.path.exists(pidfile):
+            with open(pidfile) as fh:
+                _cleanup(int(fh.read()))
+
+
+@pytest.mark.parametrize("kind", ["subprocess", "ipc"])
+def test_non_utf8_stderr_is_replaced(kind):
+    code = "import os\nos.write(2, b'\\xff\\xfeBAD\\n')\nprint('ok')"
+    result = _runtime(kind).execute(code, timeout=10)
+    assert result.return_code == 0, result.stderr
+    assert "BAD" in result.stderr
+    assert "\ufffd" in result.stderr
+    assert result.stdout.strip() == "ok"
+
+
+def test_ipc_cancellation_skips_atexit_window():
+    previous = signal.signal(signal.SIGALRM, _raise_keyboard_interrupt)
+    start = time.monotonic()
+    signal.setitimer(signal.ITIMER_REAL, 2.0)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            _runtime("ipc").execute("import time; time.sleep(60)", timeout=30)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"cancellation waited {elapsed:.2f}s"
