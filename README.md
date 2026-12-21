@@ -119,7 +119,7 @@ Execute code in a subprocess. The validator provides language identity and code 
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `code` | `str` | Source code to execute |
-| `namespace` | `dict[str, Callable] \| None` | Callables to inject (Python only) |
+| `namespace` | `dict[str, Callable] \| None` | Not supported here: a non-empty value raises `NotImplementedError`; use `IpcSubprocessRuntime` to inject callables |
 | `timeout` | `float \| None` | Max seconds before kill; `0` expires immediately, `None` is unbounded |
 
 ### `CodeResult`

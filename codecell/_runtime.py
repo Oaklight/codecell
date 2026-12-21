@@ -1,8 +1,8 @@
 """Base runtime and validator abstractions.
 
 Defines the ABC for code execution runtimes and validators.
-Language-specific implementations (Python, Bash) inherit from these
-and provide their own validation logic and interpreter invocation.
+Language-specific implementations (the Python validator) inherit from
+these and provide their own validation logic and interpreter invocation.
 """
 
 from __future__ import annotations
@@ -260,7 +260,7 @@ class Validator(ABC):
     @property
     @abstractmethod
     def lang(self) -> str:
-        """Language identifier (e.g. ``"python"``, ``"bash"``)."""
+        """Language identifier (e.g. ``"python"``)."""
         ...
 
     @property
@@ -302,8 +302,6 @@ class NullValidator(Validator):
     def interpreter(self) -> list[str]:
         if self._lang == "python":
             return [sys.executable, "-c"]
-        if self._lang == "bash":
-            return ["bash", "-c"]
         return [self._lang, "-c"]
 
     def validate(self, code: str) -> None:
