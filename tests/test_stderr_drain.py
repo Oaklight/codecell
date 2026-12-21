@@ -74,3 +74,51 @@ def test_drain_thread_does_not_leak(runtime):
         assert not [
             thread for thread in threading.enumerate() if thread.name == "codecell-stderr-drain"
         ]
+
+
+def test_traceback_survives_a_stderr_flood(runtime):
+    """User stderr that fills the cap must not evict the in-band traceback."""
+    code = (
+        "import sys\n"
+        "sys.stderr.write('x' * 100_000)\n"
+        "sys.stderr.flush()\n"
+        "raise ValueError('BOOM-TRACEBACK')"
+    )
+    result = runtime.execute(code, timeout=10)
+    assert result.return_code == 1
+    assert "BOOM-TRACEBACK" in result.stderr
+    assert "ValueError" in result.stderr
+    assert TRUNCATION_MARKER in result.stderr
+    assert result.stderr.index(TRUNCATION_MARKER) < result.stderr.index("BOOM-TRACEBACK")
+    assert len(result.stderr.encode("utf-8")) <= MAX_OUTPUT_BYTES + len(TRUNCATION_MARKER) + 1
+
+
+def test_newline_separates_unterminated_stderr_from_traceback(runtime):
+    code = (
+        "import sys\n"
+        "sys.stderr.write('warning-no-newline')\n"
+        "sys.stderr.flush()\n"
+        "raise ValueError('x')"
+    )
+    result = runtime.execute(code, timeout=10)
+    assert "warning-no-newline\nTraceback" in result.stderr
+
+
+def test_merge_stderr_cases():
+    from codecell._runtime import HEAD_DROPPED_MARKER, _merge_stderr
+
+    # Fits: head, separator, tail.
+    assert _merge_stderr("a", False, "Traceback") == "a\nTraceback"
+    assert _merge_stderr("a\n", False, "Traceback") == "a\nTraceback"
+    assert _merge_stderr("", False, "Traceback") == "Traceback"
+    # No tail: the old behaviour.
+    assert _merge_stderr("h", True, "") == "h" + TRUNCATION_MARKER
+    # Head clipped to make room; the tail is whole.
+    tail = "T" * 1000
+    merged = _merge_stderr("h" * MAX_OUTPUT_BYTES, True, tail)
+    assert merged.endswith(tail)
+    assert TRUNCATION_MARKER in merged
+    # The tail alone fills the cap: the head is replaced by a marker.
+    big_tail = "T" * MAX_OUTPUT_BYTES
+    merged = _merge_stderr("head", True, big_tail)
+    assert merged == HEAD_DROPPED_MARKER + big_tail

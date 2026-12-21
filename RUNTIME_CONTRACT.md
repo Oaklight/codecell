@@ -144,8 +144,13 @@ captured in the child and delivered inside `done`.
   parent drains that pipe continuously into a bounded buffer (the first 64 KiB) and merges it
   into `CodeResult.stderr` on every path — normal `done`, timeout, and crash/EOF. On a normal
   finish the drained bytes precede the in-band `done.stderr` (traceback or `SystemExit`
-  message), preserving their relative order. Bytes beyond the buffer are drained and
-  discarded; the returned prefix ends with the truncation marker. Because the pipe is always
+  message), preserving their relative order, with a newline between them when the drained
+  text does not end with one. Bytes beyond the buffer are drained and discarded. The
+  in-band tail is the part a reader needs, so it is kept whole: when the drained head and
+  the tail together exceed 64 KiB, the head is clipped (followed by the truncation marker)
+  to make room, and if the tail alone fills the cap the head is replaced by
+  `[earlier stderr truncated]`. A flood of user `stderr` therefore cannot evict the
+  traceback. The cap applies to the retained payload; the marker is outside it. Because the pipe is always
   read, a write of any size (measured: 1 MB) cannot stall the cell. The 0.2.1 behaviour was
   the opposite: `sys.stderr.write('hello')` then `print('ok')` returned `stderr=''`, and a
   write larger than the pipe buffer hung until the timeout.
