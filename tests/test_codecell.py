@@ -174,3 +174,21 @@ class TestIsolation:
     def test_lang_inferred(self):
         py = SubprocessRuntime(PythonValidator())
         assert py.lang == "python"
+
+
+def test_popen_fallback_path(monkeypatch):
+    """The Popen branch used off Linux still captures output and enforces timeout."""
+    import codecell._runtime as runtime_module
+
+    monkeypatch.setattr(runtime_module, "_posix_spawn_session", lambda argv: None)
+    runtime = SubprocessRuntime(NullValidator("python"))
+    result = runtime.execute(
+        "import sys\nsys.stderr.write('err-line\\n')\nprint('ok')", timeout=10
+    )
+    assert result.return_code == 0, result.stderr
+    assert result.stdout.strip() == "ok"
+    assert "err-line" in result.stderr
+
+    timed = runtime.execute("import time; time.sleep(5)", timeout=0.5)
+    assert timed.timed_out is True
+    assert timed.return_code == -1
