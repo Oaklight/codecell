@@ -110,9 +110,23 @@ def _hook(obj: dict[str, Any]) -> Any:
             return base64.b64decode(value)
         if tag == "dict":
             return {k: v for k, v in value}
-    except (TypeError, ValueError, OverflowError) as exc:
+    except (TypeError, ValueError, OverflowError, ArithmeticError) as exc:
         raise CodecError(f"invalid {tag} value on the wire: {exc}") from exc
     return obj
+
+
+def clip_utf8(text: str, max_bytes: int) -> str:
+    """Return *text* cut to at most *max_bytes* UTF-8 bytes.
+
+    A character cut in the middle becomes U+FFFD, which is three bytes, so
+    the result can exceed *max_bytes* by up to two bytes.  Callers that need
+    "one byte past the cap" to detect truncation rely on that overshoot.
+    """
+    text = text[:max_bytes]  # every character takes at least one byte
+    encoded = text.encode("utf-8", errors="replace")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="replace")
 
 
 def dumps(value: Any, *, max_bytes: int | None = None) -> str:

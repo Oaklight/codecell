@@ -12,7 +12,15 @@ Protocol (JSON messages):
     Main → Sub:  {"type": "init", "protocol": 1, "tools": {"add": "doc"}, "code": "..."}
     Sub → Main:  {"type": "call", "protocol": 1, "tool": "add", "args": [1], "kwargs": {}}
     Main → Sub:  {"type": "result", "protocol": 1, "value": 3}
-    Sub → Main:  {"type": "done", "protocol": 1, "stdout": "3\\n", "stderr": "", "rc": 0}
+    Sub → Main:  {"type": "out", "protocol": 1, "data": "3\\n"}
+    Sub → Main:  {"type": "done", "protocol": 1, "stdout": "", "stderr": "", "rc": 0}
+
+Captured stdout streams in bounded ``out`` frames (flushed per line, per
+8 KiB, before every ``call`` and before ``done``); the child stops sending
+once it has sent more than ``MAX_OUTPUT_BYTES``.  ``done.stdout`` is kept
+for compatibility and is empty.  An error ``result`` may also carry
+``error_type`` and ``error_message``; the stub then raises
+:class:`codecell.ToolError`.  Frames without them still work.
 
 Every frame carries ``protocol``; an unknown version is rejected with a
 terminal ``done`` and an actionable message.  Tool calls are serialized
@@ -21,7 +29,8 @@ are encoded by :mod:`codecell._wire`; an unencodable argument or result
 raises ``CodecError`` rather than being reported as a tool failure.
 
     On error:
-    Main → Sub:  {"type": "result", "protocol": 1, "error": "ZeroDivisionError: ..."}
+    Main → Sub:  {"type": "result", "protocol": 1, "error": "ZeroDivisionError: ...",
+                  "error_type": "ZeroDivisionError", "error_message": "..."}
     Sub → Main:  {"type": "done", "protocol": 1, "stdout": "", "stderr": "...", "rc": 1}
 
 Channel reservation
@@ -40,11 +49,13 @@ the container backend.
 
 A ``done`` frame is sent on every Python exit path, including
 ``SystemExit`` and ``KeyboardInterrupt``.  ``os._exit`` and fatal signals
-still terminate the process without a frame; the caller sees EOF.
+still terminate the process without a frame; the caller reports that as a
+failure with the exit status or signal.
 """
 
 from __future__ import annotations
 
+import contextlib
 import io
 import os
 import sys
@@ -53,14 +64,17 @@ import traceback
 from collections.abc import Callable
 from typing import Any
 
+from ._errors import ToolError
 from ._wire import (
     MAX_TOOL_VALUE_BYTES,
     PROTOCOL_VERSION,
     CodecError,
+    clip_utf8,
     dumps,
     loads,
 )
 
+_OUT_CHUNK_CHARS = 8192
 _HIGH_FD_START = 256
 _HIGH_FD_SEARCH = 256
 
@@ -129,6 +143,14 @@ def _reserve_protocol_channel() -> tuple[io.TextIOWrapper, io.TextIOWrapper]:
     )
 
 
+def _tail_utf8(text: str, max_bytes: int) -> str:
+    """Keep the last *max_bytes* UTF-8 bytes of *text* (the traceback end)."""
+    encoded = text.encode("utf-8", errors="replace")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[-max_bytes:].decode("utf-8", errors="ignore")
+
+
 def _exit_code(exc: BaseException) -> int:
     """Map a caught ``BaseException`` to a process-style exit code.
 
@@ -148,24 +170,89 @@ def _exit_code(exc: BaseException) -> int:
     return 1
 
 
-class _Capture(io.StringIO):
-    """StringIO whose ``close()`` is a no-op.
+class _StreamingStdout(io.TextIOBase):
+    """``sys.stdout`` replacement that streams ``out`` frames to the parent.
 
-    User code may close ``sys.stdout``; the captured output up to that
-    point must still reach the caller.
+    Text is buffered and flushed on a newline, at ``_OUT_CHUNK_CHARS``,
+    and on demand.  ``close()`` is a no-op: user code may close
+    ``sys.stdout`` and the output so far must still reach the caller.
+    The limit counts UTF-8 bytes.  After more than ``limit`` bytes were
+    sent the rest is dropped; the parent only needs one byte past its cap
+    to add the truncation marker.  A character cut by the limit is sent as
+    U+FFFD (see :func:`codecell._wire.clip_utf8`).  Writing a non-``str``
+    raises ``TypeError`` and leaves the buffer untouched.
     """
+
+    def __init__(self, send: Callable[[dict], None], limit: int) -> None:
+        self._send = send
+        self._limit = limit
+        self._sent = 0
+        self._parts: list[str] = []
+        self._size = 0
+        self._lock = threading.Lock()
+        self._dead = False
+
+    def writable(self) -> bool:
+        return True
+
+    @property
+    def closed(self) -> bool:
+        return False
 
     def close(self) -> None:
         pass
+
+    def write(self, text: str) -> int:
+        if not isinstance(text, str):
+            raise TypeError(f"write() argument must be str, not {type(text).__name__}")
+        count = len(text)
+        with self._lock:
+            self._parts.append(text)
+            self._size += count
+            if self._size >= _OUT_CHUNK_CHARS or "\n" in text:
+                self._flush_locked()
+        return count
+
+    def flush(self) -> None:
+        with self._lock:
+            self._flush_locked()
+
+    def _flush_locked(self) -> None:
+        data = "".join(self._parts)
+        self._parts = []
+        self._size = 0
+        if not data or self._dead:
+            return
+        room = self._limit + 1 - self._sent
+        if room <= 0:
+            return
+        data = clip_utf8(data, room)
+        self._sent += len(data.encode("utf-8", errors="replace"))
+        for start in range(0, len(data), _OUT_CHUNK_CHARS):
+            try:
+                self._send(
+                    {
+                        "type": "out",
+                        "protocol": PROTOCOL_VERSION,
+                        "data": data[start : start + _OUT_CHUNK_CHARS],
+                    }
+                )
+            except (OSError, ValueError):
+                self._dead = True
+                return
 
 
 def main() -> None:
     """Bootstrap entry point."""
     proto_in, proto_out = _reserve_protocol_channel()
 
+    send_lock = threading.Lock()
+
     def send_to_main(msg: dict, *, max_bytes: int | None = None) -> None:
-        proto_out.write(dumps(msg, max_bytes=max_bytes) + "\n")
-        proto_out.flush()
+        line = dumps(msg, max_bytes=max_bytes) + "\n"
+        with send_lock:
+            proto_out.write(line)
+            proto_out.flush()
 
     def recv_from_main() -> dict:
         line = proto_in.readline()
@@ -201,7 +288,9 @@ def main() -> None:
         tool_docs = {name: None for name in raw_tools}
     code: str = init["code"]
 
-    captured_stdout = _Capture()
+    from ._runtime import MAX_OUTPUT_BYTES
+
+    captured_stdout = _StreamingStdout(send_to_main, MAX_OUTPUT_BYTES)
     sys.stdout = captured_stdout
 
     # Build stub namespace.  One lock covers the send/recv pair so calls
@@ -213,6 +302,7 @@ def main() -> None:
         def make_stub_fn(tool_name: str, tool_doc: str | None) -> Callable[..., Any]:
             def stub(*args, **kwargs):
                 with call_lock:
+                    captured_stdout.flush()  # keep output ordered before the call
                     try:
                         send_to_main(
                             {
@@ -237,7 +327,13 @@ def main() -> None:
                 if resp.get("error"):
                     if resp.get("error_kind") == "codec":
                         raise CodecError(resp["error"])
-                    raise RuntimeError(f"Tool {tool_name} failed: {resp['error']}")
+                    error_type = resp.get("error_type")
+                    if isinstance(error_type, str) and error_type:
+                        detail = resp.get("error_message")
+                        if not isinstance(detail, str):
+                            detail = str(resp["error"])
+                        raise ToolError(tool_name, detail, error_type)
+                    raise ToolError(tool_name, str(resp["error"]))
                 return resp["value"]
 
             stub.__name__ = tool_name
@@ -253,6 +349,9 @@ def main() -> None:
 
     exec_globals: dict = {"__builtins__": builtins.__dict__, "__name__": "__main__"}
     exec_globals.update(namespace)
+
+    # The tool namespace wins over this convenience name.
+    exec_globals.setdefault("ToolError", ToolError)
 
     rc = 0
     stderr_text = ""
@@ -271,12 +370,17 @@ def main() -> None:
         else:
             stderr_text = traceback.format_exc()
     finally:
-        stdout_text = captured_stdout.getvalue()
+        # A failing flush (closed channel, hostile state) must not cost the
+        # terminal frame.
+        with contextlib.suppress(BaseException):
+            captured_stdout.flush()
+        # Keep the end of stderr (the traceback), within the parent's cap.
+        stderr_text = _tail_utf8(stderr_text, MAX_OUTPUT_BYTES)
         send_to_main(
             {
                 "type": "done",
                 "protocol": PROTOCOL_VERSION,
-                "stdout": stdout_text,
+                "stdout": "",
                 "stderr": stderr_text,
                 "rc": rc,
             }
