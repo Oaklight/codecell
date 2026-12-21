@@ -1,70 +1,106 @@
-"""Bootstrap script executed inside the IPC subprocess.
+"""Supervisor process and shared IPC bootstrap helpers.
 
-:class:`IpcSubprocessRuntime` starts this module with ``python -c``, after
-putting the parent's own package root first on ``sys.path`` so the child
-runs the same protocol and codec as the parent.  It receives tool specs and code over a
-dedicated channel, builds stub functions that send IPC messages back to
-the main process for real tool execution, then runs the code via
-``exec()``.
+:class:`IpcSubprocessRuntime` starts this module with ``python -c`` as the
+trusted **supervisor**.  The supervisor owns the host protocol channel (fds
+0/1 on start), speaks protocol v1 to the parent, and runs no user code.
 
-Protocol (JSON messages):
+The supervisor starts a separate **executor** process
+(``codecell._ipc_executor``) for the user's code and relays between the two.
+The executor inherits only pipes to the supervisor (stdin/stdout/stderr of
+the Popen; ``close_fds=True``), never the host protocol descriptors.  After
+executor start those data pipes are relocated above 256 and fds 0/1 are
+pointed at ``os.devnull`` before user code runs.
 
-    Main → Sub:  {"type": "init", "protocol": 1, "tools": {"add": "doc"}, "code": "..."}
-    Sub → Main:  {"type": "call", "protocol": 1, "tool": "add", "args": [1], "kwargs": {}}
-    Main → Sub:  {"type": "result", "protocol": 1, "value": 3}
-    Sub → Main:  {"type": "out", "protocol": 1, "data": "3\\n"}
-    Sub → Main:  {"type": "done", "protocol": 1, "stdout": "", "stderr": "", "rc": 0}
+Internal channel
+----------------
+
+Executor -> supervisor frames carry data only (``kind`` is distinct from the
+host frame ``type``):
+
+    {"kind": "out",   "protocol": 1, "data": "3\\n"}
+    {"kind": "call",  "protocol": 1, "tool": "add", "args": [1], "kwargs": {}}
+    {"kind": "final", "protocol": 1, "rc": 0, "stderr": ""}
+
+Supervisor -> executor frames:
+
+    {"kind": "init",   "protocol": 1, "tools": {"add": "doc"}, "code": "..."}
+    {"kind": "result", "protocol": 1, "value": 3}  # host ``result`` fields
+    {"kind": "eof",    "protocol": 1}
+
+The supervisor validates the internal frames and is the only process that
+writes host frames: ``out``, ``call``, and exactly one supervisor-built
+``done``.  User code can still write arbitrary bytes to its internal data
+fds, but it cannot express a host ``done`` or a host ``result``: host-shaped
+frames (``{"type": ...}``) on the internal channel are ignored.  Payloads of
+relayed calls and results are moved as raw JSON (plain ``json`` parsing, no
+codec decode/re-encode) so tagged values keep their bytes and decode exactly
+once on the receiving side.
+
+Host protocol (unchanged, protocol v1):
+
+    Main -> Sub:  {"type": "init", "protocol": 1, "tools": ..., "code": "..."}
+    Sub  -> Main: {"type": "call", "protocol": 1, "tool": "add", "args": [1], "kwargs": {}}
+    Main -> Sub:  {"type": "result", "protocol": 1, "value": 3}
+    Sub  -> Main: {"type": "out", "protocol": 1, "data": "3\\n"}
+    Sub  -> Main: {"type": "done", "protocol": 1, "stdout": "", "stderr": "", "rc": 0}
 
 Captured stdout streams in bounded ``out`` frames (flushed per line, per
-8 KiB, before every ``call`` and before ``done``); the child stops sending
-once it has sent more than ``MAX_OUTPUT_BYTES``.  ``done.stdout`` is kept
-for compatibility and is empty.  An error ``result`` may also carry
-``error_type`` and ``error_message``; the stub then raises
-:class:`codecell.ToolError`.  Frames without them still work.
+8 KiB, before every ``call`` and before ``done``); the executor stops sending
+once it has sent more than ``MAX_OUTPUT_BYTES``.  An error ``result`` may
+carry ``error_type`` and ``error_message``; the stub then raises
+:class:`codecell.ToolError`.  Frames without them still work.  Values are
+encoded by :mod:`codecell._wire`; an unencodable argument or result raises
+``CodecError`` rather than being reported as a tool failure.  A child-side
+call lock serializes calls from user threads.
 
-Every frame carries ``protocol``; an unknown version is rejected with a
-terminal ``done`` and an actionable message.  Tool calls are serialized
-by a lock so calls from user threads cannot interleave frames.  Values
-are encoded by :mod:`codecell._wire`; an unencodable argument or result
-raises ``CodecError`` rather than being reported as a tool failure.
+Process boundary
+----------------
 
-    On error:
-    Main → Sub:  {"type": "result", "protocol": 1, "error": "ZeroDivisionError: ...",
-                  "error_type": "ZeroDivisionError", "error_message": "..."}
-    Sub → Main:  {"type": "done", "protocol": 1, "stdout": "", "stderr": "...", "rc": 1}
+The host protocol fds live only in the supervisor, which is marked
+non-dumpable on Linux (``prctl(PR_SET_DUMPABLE, 0)``) so the executor cannot
+open them through ``/proc/<supervisor>/fd``.  The executor is also marked
+non-dumpable so its own descendants cannot open the executor's data fds.
+While ``IpcSubprocessRuntime.execute()`` runs on Linux the calling parent is
+marked non-dumpable too (process-wide refcount, prior value restored in
+``finally``), so the executor cannot reopen the parent's pipe ends through
+``/proc/<parent>/fd``; this also disables core dumps and ptrace/debugger
+attach to the host process for the duration of the call.  An executor with
+the same uid can still signal the supervisor (or the parent) and kill it;
+the host then observes a failure, never a forged success.  It can also
+inspect its own ``/proc/self`` state, like any same-uid process.  This is a
+process separation, not a sandbox: resource limits, filesystem, network,
+and environment remain the caller's.
 
-Channel reservation
--------------------
-
-The protocol uses duplicated descriptors relocated to high fd numbers,
-and file descriptors 0 and 1 are redirected to ``os.devnull`` before any
-user code runs.  The obvious handles (``sys.stdin``, ``sys.__stdout__``,
-``io.open(1)``) therefore cannot read or forge protocol frames, and
-closing the low fds does not break the channel.
-
-This is hardening, not a same-process security boundary: a determined
-program can enumerate ``/proc/self/fd`` or walk frames to reach the
-writer.  Full enforcement needs a protocol shim in a separate process or
-the container backend.
-
-A ``done`` frame is sent on every Python exit path, including
-``SystemExit`` and ``KeyboardInterrupt``.  ``os._exit`` and fatal signals
-still terminate the process without a frame; the caller reports that as a
-failure with the exit status or signal.
+The supervisor emits a host ``done`` for every path: the executor's final
+status, or an executor that exits without one (``os._exit``, a fatal signal,
+missing output descriptor), using the same failure wording as before.  A
+timeout or host cancellation kills the whole process group on POSIX
+(supervisor, executor, and in-group descendants).  On Windows the host can
+signal only the direct child (the supervisor); the supervisor creates a Job
+Object with ``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`` and assigns itself (or,
+if that call fails, the executor) so terminating the supervisor kills the
+executor and its descendants.  If the Job Object API fails the supervisor
+warns and falls back to terminating the executor directly on normal exit;
+an externally killed supervisor then leaves the executor running.
 """
 
 from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
+import queue
+import select
+import signal
+import subprocess
 import sys
 import threading
-import traceback
+import time
+import warnings
 from collections.abc import Callable
 from typing import Any
 
-from ._errors import ToolError
 from ._wire import (
     MAX_TOOL_VALUE_BYTES,
     PROTOCOL_VERSION,
@@ -77,6 +113,53 @@ from ._wire import (
 _OUT_CHUNK_CHARS = 8192
 _HIGH_FD_START = 256
 _HIGH_FD_SEARCH = 256
+
+#: Internal supervisor/executor protocol version (distinct from host frames).
+INTERNAL_PROTOCOL_VERSION = 1
+KIND_INIT = "init"
+KIND_OUT = "out"
+KIND_CALL = "call"
+KIND_FINAL = "final"
+KIND_RESULT = "result"
+KIND_EOF = "eof"
+
+_EXIT_WAIT_SECONDS = 1.0
+_EXECUTOR_ATEXIT_SECONDS = 1.7
+_STDERR_CHUNK = 65_536
+_STDERR_POLL_SECONDS = 0.05
+_STDERR_SHUTDOWN_DRAIN_SECONDS = 0.2
+_STDERR_JOIN_SECONDS = 0.5
+_STDERR_WINDOWS_JOIN_SECONDS = 0.25
+
+#: Supervisor event queue bound, matching the parent's 256-frame bound.
+_QUEUE_HIGH_WATER = 256
+#: Longest host frame line the supervisor buffers (a host ``result`` frame is
+#: capped at ``MAX_TOOL_VALUE_BYTES`` by the parent, with framing overhead).
+_MAX_HOST_LINE_CHARS = MAX_TOOL_VALUE_BYTES + 65_536
+#: Longest internal executor frame line the supervisor buffers (a ``call``
+#: frame is capped at ``MAX_TOOL_VALUE_BYTES``, a ``final`` stderr tail or an
+#: ``out`` chunk can grow under JSON escaping).
+_MAX_INTERNAL_LINE_CHARS = 2 * MAX_TOOL_VALUE_BYTES
+
+_PR_GET_DUMPABLE = 3
+_PR_SET_DUMPABLE = 4
+_SYS_PRCTL_BY_MACHINE = {
+    "x86_64": 157,
+    "aarch64": 167,
+    "armv7l": 172,
+    "i386": 172,
+    "i686": 172,
+    "ppc": 171,
+    "ppc64": 171,
+    "ppc64le": 171,
+    "riscv64": 258,
+    "s390x": 172,
+    "loongarch64": 218,
+}
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
+_PROCESS_SET_QUOTA = 0x0100
+_PROCESS_TERMINATE = 0x0001
 
 
 def _fd_limit() -> int:
@@ -97,14 +180,10 @@ def _fd_limit() -> int:
 def _move_to_high_fd(fd: int) -> int:
     """Relocate *fd* to a free descriptor above ``_HIGH_FD_START``.
 
-    Predictable low descriptors (3, 4, ...) are easy for user code to
-    close or write to; a high descriptor makes accidental interference
-    unlikely.  Frame introspection can still reach the writer, so this is
-    hardening rather than a boundary.  The search is bounded by the
-    process's ``RLIMIT_NOFILE``; if no candidate is available the original
-    descriptor is kept so the channel still works.  The relocated
-    descriptor is non-inheritable, so a spawned grandchild cannot write to
-    the protocol channel through ``close_fds=False``.
+    The search is bounded by the process's ``RLIMIT_NOFILE``; if no candidate
+    is available the original descriptor is kept so the channel still works.
+    The relocated descriptor is non-inheritable, so a spawned grandchild
+    cannot write to the channel through ``close_fds=False``.
     """
     limit = _fd_limit()
     start = min(_HIGH_FD_START, max(3, limit // 2))
@@ -125,8 +204,8 @@ def _move_to_high_fd(fd: int) -> int:
 def _reserve_protocol_channel() -> tuple[io.TextIOWrapper, io.TextIOWrapper]:
     """Move protocol I/O off fds 0/1 and redirect those fds to devnull.
 
-    The duplicates share the original open file descriptions, so the
-    init line and later frames flow unchanged.  After this returns, user
+    Used by both processes: the supervisor moves its host protocol fds, and
+    the executor moves its data pipes to the supervisor.  After this returns,
     code that reaches fd 0/1 reads or writes ``os.devnull``.
     """
     in_fd = _move_to_high_fd(os.dup(0))
@@ -141,6 +220,215 @@ def _reserve_protocol_channel() -> tuple[io.TextIOWrapper, io.TextIOWrapper]:
         os.fdopen(in_fd, "r", encoding="utf-8", newline="\n"),
         os.fdopen(out_fd, "w", encoding="utf-8", newline="\n", buffering=1),
     )
+
+
+def _prctl(option: int, arg2: int) -> int | None:
+    """Call ``prctl(option, arg2, 0, 0, 0)`` through libc or the syscall.
+
+    Returns:
+        The raw return value (``-1`` on a failed call), or ``None`` when no
+        call is available on this platform/architecture.
+    """
+    try:
+        import ctypes
+    except ImportError:
+        return None
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+    except OSError:
+        libc = None
+    if libc is not None:
+        func = getattr(libc, "prctl", None)
+        if func is not None:
+            try:
+                func.restype = ctypes.c_int
+                func.argtypes = [
+                    ctypes.c_int,
+                    ctypes.c_ulong,
+                    ctypes.c_ulong,
+                    ctypes.c_ulong,
+                    ctypes.c_ulong,
+                ]
+                result = int(func(option, arg2, 0, 0, 0))
+                if result != -1:
+                    return result
+            except (AttributeError, OSError, TypeError, ValueError):
+                pass
+    try:
+        number = _SYS_PRCTL_BY_MACHINE.get(os.uname().machine)
+    except (AttributeError, OSError):
+        number = None
+    if number is None:
+        return None
+    try:
+        if libc is None:
+            import ctypes
+
+            libc = ctypes.CDLL(None, use_errno=True)
+        syscall = getattr(libc, "syscall", None)
+        if syscall is None:
+            return None
+        syscall.restype = ctypes.c_long
+        return int(syscall(number, option, arg2, 0, 0, 0))
+    except (AttributeError, ImportError, OSError, OverflowError, TypeError, ValueError):
+        return None
+
+
+def _get_dumpable() -> int | None:
+    """Return this process's Linux dumpable flag (0, 1, or 2), or ``None``."""
+    if not sys.platform.startswith("linux"):
+        return None
+    value = _prctl(_PR_GET_DUMPABLE, 0)
+    if value is None or value < 0:
+        return None
+    return value
+
+
+def _set_dumpable(value: int) -> bool:
+    """Set this process's Linux dumpable flag; return whether it succeeded."""
+    if not sys.platform.startswith("linux"):
+        return False
+    return _prctl(_PR_SET_DUMPABLE, value) == 0
+
+
+def _set_non_dumpable() -> bool:
+    """Mark this process non-dumpable on Linux.
+
+    Returns:
+        ``True`` when the process is now non-dumpable (``prctl`` succeeded);
+        ``False`` on non-Linux or when the call failed.  On Linux a failure
+        emits a :class:`RuntimeWarning` and leaves the process dumpable.
+    """
+    if not sys.platform.startswith("linux"):
+        return False
+    if _set_dumpable(0):
+        return True
+    warnings.warn(
+        "codecell: prctl(PR_SET_DUMPABLE, 0) failed; process remains dumpable",
+        RuntimeWarning,
+        stacklevel=2,
+    )
+    return False
+
+
+def _windows_kill_on_close_job() -> Any | None:
+    """Create a Windows Job Object that kills its processes when closed.
+
+    Returns:
+        An opaque ``(kernel32, handle)`` pair on success, or ``None`` off
+        Windows or when a Win32 call fails.
+    """
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+    except (ImportError, OSError):
+        return None
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if win_dll is None:
+        return None
+
+    class _BasicLimitInformation(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _IoCounters(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    class _ExtendedLimitInformation(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _BasicLimitInformation),
+            ("IoInfo", _IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    try:
+        kernel32 = win_dll("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+        ]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetCurrentProcess.argtypes = []
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        handle = kernel32.CreateJobObjectW(None, None)
+        if not handle:
+            return None
+        info = _ExtendedLimitInformation()
+        info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok = kernel32.SetInformationJobObject(
+            handle,
+            _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        )
+        if not ok:
+            kernel32.CloseHandle(handle)
+            return None
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
+    return (kernel32, handle)
+
+
+def _assign_current_process_to_job(job: Any) -> bool:
+    """Try to put the current process (and future children) in *job*."""
+    kernel32, handle = job
+    try:
+        return bool(kernel32.AssignProcessToJobObject(handle, kernel32.GetCurrentProcess()))
+    except (AttributeError, OSError, TypeError, ValueError):
+        return False
+
+
+def _assign_pid_to_job(job: Any, pid: int) -> bool:
+    """Try to put process *pid* into *job*."""
+    kernel32, handle = job
+    try:
+        process = kernel32.OpenProcess(_PROCESS_SET_QUOTA | _PROCESS_TERMINATE, False, pid)
+        if not process:
+            return False
+        try:
+            return bool(kernel32.AssignProcessToJobObject(handle, process))
+        finally:
+            kernel32.CloseHandle(process)
+    except (AttributeError, OSError, TypeError, ValueError):
+        return False
+
+
+def _close_windows_job(job: Any) -> None:
+    """Close a Job Object handle (kills its remaining processes on Windows)."""
+    kernel32, handle = job
+    with contextlib.suppress(AttributeError, OSError, TypeError, ValueError):
+        kernel32.CloseHandle(handle)
 
 
 def _tail_utf8(text: str, max_bytes: int) -> str:
@@ -171,14 +459,13 @@ def _exit_code(exc: BaseException) -> int:
 
 
 class _StreamingStdout(io.TextIOBase):
-    """``sys.stdout`` replacement that streams ``out`` frames to the parent.
+    """``sys.stdout`` replacement that streams internal ``out`` frames.
 
     Text is buffered and flushed on a newline, at ``_OUT_CHUNK_CHARS``,
     and on demand.  ``close()`` is a no-op: user code may close
     ``sys.stdout`` and the output so far must still reach the caller.
     The limit counts UTF-8 bytes.  After more than ``limit`` bytes were
-    sent the rest is dropped; the parent only needs one byte past its cap
-    to add the truncation marker.  A character cut by the limit is sent as
+    sent the rest is dropped.  A character cut by the limit is sent as
     U+FFFD (see :func:`codecell._wire.clip_utf8`).  Writing a non-``str``
     raises ``TypeError`` and leaves the buffer untouched.
     """
@@ -232,8 +519,8 @@ class _StreamingStdout(io.TextIOBase):
             try:
                 self._send(
                     {
-                        "type": "out",
-                        "protocol": PROTOCOL_VERSION,
+                        "kind": KIND_OUT,
+                        "protocol": INTERNAL_PROTOCOL_VERSION,
                         "data": data[start : start + _OUT_CHUNK_CHARS],
                     }
                 )
@@ -242,23 +529,413 @@ class _StreamingStdout(io.TextIOBase):
                 return
 
 
+class _HostGone(Exception):
+    """The host protocol channel could not be written."""
+
+
+class _ExecutorWriteFailed(Exception):
+    """Forwarding a result to the executor failed."""
+
+    def __init__(self, cause: BaseException) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+
+
+def _executor_command() -> list[str]:
+    """Run the executor bootstrap from the supervisor's own package tree."""
+    package_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    code = (
+        "import sys; "
+        f"sys.path.insert(0, {package_root!r}); "
+        "from codecell._ipc_executor import main; main()"
+    )
+    return [sys.executable, "-c", code]
+
+
+def _json_line(msg: dict[str, Any], *, max_bytes: int | None = None) -> str:
+    """Serialize a supervisor frame (raw JSON, no codec transformation)."""
+    try:
+        text = json.dumps(msg)
+    except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+        raise CodecError(f"cannot encode value on the wire: {type(exc).__name__}: {exc}") from exc
+    if max_bytes is not None:
+        size = len(text.encode("utf-8"))
+        if size > max_bytes:
+            raise CodecError(f"encoded payload is {size} bytes, limit is {max_bytes} bytes")
+    return text
+
+
+def _parse_internal_frame(line: str) -> dict[str, Any] | None:
+    """Return a valid executor data frame, or ``None`` for junk/unknown."""
+    try:
+        msg = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(msg, dict):
+        return None
+    if msg.get("protocol") != INTERNAL_PROTOCOL_VERSION:
+        return None
+    if msg.get("kind") not in (KIND_OUT, KIND_CALL, KIND_FINAL):
+        return None
+    return msg
+
+
+def _write_stderr(chunk: bytes) -> bool:
+    """Write all of *chunk* to fd 2; return whether it succeeded."""
+    view = memoryview(chunk)
+    while view:
+        try:
+            written = os.write(2, view)
+        except (OSError, ValueError):
+            return False
+        if written <= 0:
+            return False
+        view = view[written:]
+    return True
+
+
+def _forward_stderr_blocking(fd: int) -> None:
+    """Copy the executor's OS stderr pipe until EOF (no stop support)."""
+    try:
+        while True:
+            chunk = os.read(fd, _STDERR_CHUNK)
+            if not chunk:
+                return
+            if not _write_stderr(chunk):
+                return
+    except (OSError, ValueError):
+        return
+
+
+def _forward_stderr(fd: int, stop: threading.Event) -> None:
+    """Copy the executor's OS stderr pipe to the supervisor's stderr.
+
+    On POSIX the read is interruptible through *stop*: after the executor has
+    exited the thread drains what is already readable for a bounded time and
+    returns instead of waiting for EOF from a descendant that inherited the
+    write end.  On Windows pipes cannot be selected; the blocking copy runs
+    and the supervisor joins it with a short timeout.
+    """
+    if os.name != "posix":
+        _forward_stderr_blocking(fd)
+        return
+    try:
+        while not stop.is_set():
+            ready, _, _ = select.select([fd], [], [], _STDERR_POLL_SECONDS)
+            if not ready:
+                continue
+            chunk = os.read(fd, _STDERR_CHUNK)
+            if not chunk:
+                return
+            if not _write_stderr(chunk):
+                return
+        deadline = time.monotonic() + _STDERR_SHUTDOWN_DRAIN_SECONDS
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            ready, _, _ = select.select([fd], [], [], 0)
+            if not ready:
+                return
+            chunk = os.read(fd, _STDERR_CHUNK)
+            if not chunk:
+                return
+            if not _write_stderr(chunk):
+                return
+    except (OSError, ValueError):
+        return
+
+
+def _read_bounded_line(stream: Any, limit: int) -> str | None:
+    """Read one line of at most *limit* characters.
+
+    Returns:
+        The line (``""`` at EOF), or ``None`` when the line exceeded *limit*
+        and its remainder was discarded through the newline.
+    """
+    chunk = stream.readline(limit + 1)
+    if not chunk:
+        return ""
+    if chunk.endswith("\n"):
+        return chunk if len(chunk) <= limit else None
+    if len(chunk) <= limit:
+        return chunk  # EOF without a trailing newline
+    while True:
+        more = stream.readline(limit + 1)
+        if not more or more.endswith("\n"):
+            return None
+
+
+def _stop_executor(proc: subprocess.Popen[str], *, linger: bool) -> None:
+    """Finish the executor: grace on a normal finish, else terminate it."""
+    if proc.poll() is None and linger:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=_EXECUTOR_ATEXIT_SECONDS)
+    if proc.poll() is not None:
+        return
+    with contextlib.suppress(OSError):
+        proc.terminate()
+    try:
+        proc.wait(timeout=_EXIT_WAIT_SECONDS)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    with contextlib.suppress(OSError):
+        proc.kill()
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+        proc.wait(timeout=_EXIT_WAIT_SECONDS)
+
+
+def _describe_executor_exit(rc: int) -> str:
+    if rc < 0:
+        try:
+            name = f" ({signal.Signals(-rc).name})"
+        except ValueError:
+            name = ""
+        return f"Child process was killed by signal {-rc}{name} without sending a result\n"
+    return f"Child process exited with status {rc} without sending a result\n"
+
+
+def _supervise(
+    proc: subprocess.Popen[str],
+    proto_in: io.TextIOBase,
+    write_host_line: Callable[[str], None],
+    max_output_bytes: int,
+) -> bool:
+    """Relay between host, executor, and tool calls.
+
+    Returns:
+        ``True`` when a terminal ``final`` frame was received (the caller
+        should let the executor finish its own shutdown), ``False`` when the
+        supervisor synthesized a failure or the host closed the channel.
+    """
+    assert proc.stdin is not None
+    assert proc.stdout is not None
+
+    events: queue.Queue[tuple[str, Any]] = queue.Queue()
+
+    def wait_for_queue() -> None:
+        while events.qsize() > _QUEUE_HIGH_WATER:
+            time.sleep(0.005)
+
+    def read_host() -> None:
+        try:
+            while True:
+                line = _read_bounded_line(proto_in, _MAX_HOST_LINE_CHARS)
+                if line is None:
+                    continue
+                if not line:
+                    break
+                wait_for_queue()
+                events.put(("host", line))
+        except (OSError, ValueError):
+            pass
+        events.put(("host_eof", None))
+
+    def read_exec() -> None:
+        try:
+            assert proc.stdout is not None
+            while True:
+                line = _read_bounded_line(proc.stdout, _MAX_INTERNAL_LINE_CHARS)
+                if line is None:
+                    continue
+                if not line:
+                    break
+                wait_for_queue()
+                events.put(("exec", line))
+        except (OSError, ValueError):
+            pass
+        events.put(("exec_eof", None))
+
+    threading.Thread(target=read_host, name="codecell-host-reader", daemon=True).start()
+    threading.Thread(target=read_exec, name="codecell-exec-reader", daemon=True).start()
+
+    out_sent = 0
+    inflight = False
+    host_closed = False
+
+    def send_exec_text(text: str) -> None:
+        try:
+            assert proc.stdin is not None
+            proc.stdin.write(text + "\n")
+            proc.stdin.flush()
+        except (OSError, ValueError) as exc:
+            raise _ExecutorWriteFailed(exc) from exc
+
+    def send_exec_msg(msg: dict[str, Any]) -> None:
+        send_exec_text(_json_line(msg))
+
+    def send_host_msg(msg: dict[str, Any], *, max_bytes: int | None = None) -> None:
+        write_host_line(_json_line(msg, max_bytes=max_bytes))
+
+    def forward_out(data: str) -> None:
+        nonlocal out_sent
+        room = max_output_bytes + 1 - out_sent
+        if not data or room <= 0:
+            return
+        piece = clip_utf8(data, room)
+        out_sent += len(piece.encode("utf-8", errors="replace"))
+        for start in range(0, len(piece), _OUT_CHUNK_CHARS):
+            send_host_msg(
+                {
+                    "type": "out",
+                    "protocol": PROTOCOL_VERSION,
+                    "data": piece[start : start + _OUT_CHUNK_CHARS],
+                }
+            )
+
+    def send_failure(message: str, rc: int) -> None:
+        send_host_msg(
+            {
+                "type": "done",
+                "protocol": PROTOCOL_VERSION,
+                "stdout": "",
+                "stderr": message,
+                "rc": rc,
+            }
+        )
+
+    def executor_without_final() -> None:
+        rc = proc.poll()
+        if rc is None:
+            try:
+                rc = proc.wait(timeout=_EXIT_WAIT_SECONDS)
+            except subprocess.TimeoutExpired:
+                _stop_executor(proc, linger=False)
+                send_failure("Child process was still running and was terminated\n", 1)
+                return
+        if rc < 0:
+            send_failure(_describe_executor_exit(rc), rc)
+        else:
+            send_failure(_describe_executor_exit(rc), rc if rc else 1)
+
+    def forward_host_result(line: str) -> None:
+        try:
+            msg = json.loads(line)
+        except (ValueError, RecursionError):
+            msg = None
+        if not isinstance(msg, dict):
+            send_exec_msg(
+                {
+                    "kind": KIND_RESULT,
+                    "protocol": INTERNAL_PROTOCOL_VERSION,
+                    "error": "host sent a malformed result frame",
+                    "error_kind": "codec",
+                }
+            )
+            return
+        internal = {key: value for key, value in msg.items() if key not in ("type", "kind")}
+        internal["kind"] = KIND_RESULT
+        send_exec_msg(internal)
+
+    def send_call(msg: dict[str, Any]) -> None:
+        tool_name = msg.get("tool")
+        args = msg.get("args", [])
+        kwargs = msg.get("kwargs", {})
+        if (
+            not isinstance(tool_name, str)
+            or not isinstance(args, list)
+            or not isinstance(kwargs, dict)
+        ):
+            raise CodecError("malformed call frame")
+        host_frame = {
+            "type": "call",
+            "protocol": PROTOCOL_VERSION,
+            "tool": tool_name,
+            "args": args,
+            "kwargs": kwargs,
+        }
+        write_host_line(_json_line(host_frame, max_bytes=MAX_TOOL_VALUE_BYTES))
+
+    def handle_call(msg: dict[str, Any]) -> None:
+        nonlocal inflight
+        try:
+            send_call(msg)
+        except CodecError as exc:
+            send_exec_msg(
+                {
+                    "kind": KIND_RESULT,
+                    "protocol": INTERNAL_PROTOCOL_VERSION,
+                    "error": str(exc),
+                    "error_kind": "codec",
+                }
+            )
+            return
+        inflight = True
+
+    try:
+        while True:
+            kind, payload = events.get()
+            if kind == "host_eof":
+                host_closed = True
+                if inflight:
+                    inflight = False
+                    send_exec_msg({"kind": KIND_EOF, "protocol": INTERNAL_PROTOCOL_VERSION})
+                continue
+            if kind == "host":
+                if inflight:
+                    inflight = False
+                    forward_host_result(payload)
+                continue
+            if kind == "exec_eof":
+                executor_without_final()
+                return False
+            msg = _parse_internal_frame(payload)
+            if msg is None:
+                continue
+            msg_kind = msg["kind"]
+            if msg_kind == KIND_OUT:
+                data = msg.get("data")
+                if isinstance(data, str):
+                    forward_out(data)
+                continue
+            if msg_kind == KIND_CALL:
+                if inflight:
+                    continue
+                if host_closed:
+                    # Old child wrote the call and then read EOF from stdin.
+                    with contextlib.suppress(CodecError):
+                        send_call(msg)
+                    send_exec_msg({"kind": KIND_EOF, "protocol": INTERNAL_PROTOCOL_VERSION})
+                    continue
+                handle_call(msg)
+                continue
+            # KIND_FINAL
+            rc = msg.get("rc", 1)
+            if not isinstance(rc, int):
+                rc = 1
+            stderr = msg.get("stderr", "")
+            if not isinstance(stderr, str):
+                stderr = str(stderr)
+            send_host_msg(
+                {
+                    "type": "done",
+                    "protocol": PROTOCOL_VERSION,
+                    "stdout": "",
+                    "stderr": _tail_utf8(stderr, max_output_bytes),
+                    "rc": rc,
+                }
+            )
+            return True
+    except _ExecutorWriteFailed as exc:
+        cause = exc.cause
+        send_failure(f"Could not write to the executor ({type(cause).__name__}: {cause}). \n", 1)
+        return False
+
+
 def main() -> None:
-    """Bootstrap entry point."""
+    """Supervisor entry point."""
+    _set_non_dumpable()
     proto_in, proto_out = _reserve_protocol_channel()
+    host_write_lock = threading.Lock()
 
-    send_lock = threading.Lock()
-
-    def send_to_main(msg: dict, *, max_bytes: int | None = None) -> None:
-        line = dumps(msg, max_bytes=max_bytes) + "\n"
-        with send_lock:
-            proto_out.write(line)
-            proto_out.flush()
-
-    def recv_from_main() -> dict:
-        line = proto_in.readline()
-        if not line:
-            raise EOFError("Main process closed pipe")
-        return loads(line)
+    def write_host_line(text: str) -> None:
+        try:
+            with host_write_lock:
+                proto_out.write(text + "\n")
+                proto_out.flush()
+        except (OSError, ValueError) as exc:
+            raise _HostGone from exc
 
     init_line = proto_in.readline()
     if not init_line:
@@ -266,126 +943,113 @@ def main() -> None:
     init = loads(init_line)
     version = init.get("protocol")
     if version != PROTOCOL_VERSION:
-        send_to_main(
-            {
-                "type": "done",
-                "protocol": PROTOCOL_VERSION,
-                "stdout": "",
-                "stderr": (
-                    f"Unsupported protocol version {version!r}; "
-                    f"codecell requires {PROTOCOL_VERSION}\n"
-                ),
-                "rc": 1,
-            }
+        write_host_line(
+            _json_line(
+                {
+                    "type": "done",
+                    "protocol": PROTOCOL_VERSION,
+                    "stdout": "",
+                    "stderr": (
+                        f"Unsupported protocol version {version!r}; "
+                        f"codecell requires {PROTOCOL_VERSION}\n"
+                    ),
+                    "rc": 1,
+                }
+            )
         )
         return
 
-    # tools can be a list of names (legacy) or a dict of name→doc
     raw_tools = init["tools"]
-    if isinstance(raw_tools, dict):
-        tool_docs: dict[str, str | None] = raw_tools
-    else:
-        tool_docs = {name: None for name in raw_tools}
     code: str = init["code"]
 
     from ._runtime import MAX_OUTPUT_BYTES
 
-    captured_stdout = _StreamingStdout(send_to_main, MAX_OUTPUT_BYTES)
-    sys.stdout = captured_stdout
-
-    # Build stub namespace.  One lock covers the send/recv pair so calls
-    # from user threads are serialized instead of interleaving frames.
-    call_lock = threading.Lock()
-    namespace: dict = {}
-    for name, doc in tool_docs.items():
-
-        def make_stub_fn(tool_name: str, tool_doc: str | None) -> Callable[..., Any]:
-            def stub(*args, **kwargs):
-                with call_lock:
-                    captured_stdout.flush()  # keep output ordered before the call
-                    try:
-                        send_to_main(
-                            {
-                                "type": "call",
-                                "protocol": PROTOCOL_VERSION,
-                                "tool": tool_name,
-                                "args": list(args),
-                                "kwargs": kwargs,
-                            },
-                            max_bytes=MAX_TOOL_VALUE_BYTES,
-                        )
-                    except CodecError as exc:
-                        raise CodecError(
-                            f"arguments for tool {tool_name!r} are not encodable: {exc}"
-                        ) from exc
-                    resp = recv_from_main()
-                if resp.get("protocol") != PROTOCOL_VERSION:
-                    raise RuntimeError(
-                        f"Protocol mismatch: main sent {resp.get('protocol')!r}, "
-                        f"expected {PROTOCOL_VERSION}"
-                    )
-                if resp.get("error"):
-                    if resp.get("error_kind") == "codec":
-                        raise CodecError(resp["error"])
-                    error_type = resp.get("error_type")
-                    if isinstance(error_type, str) and error_type:
-                        detail = resp.get("error_message")
-                        if not isinstance(detail, str):
-                            detail = str(resp["error"])
-                        raise ToolError(tool_name, detail, error_type)
-                    raise ToolError(tool_name, str(resp["error"]))
-                return resp["value"]
-
-            stub.__name__ = tool_name
-            stub.__qualname__ = tool_name
-            stub.__doc__ = tool_doc
-            return stub
-
-        namespace[name] = make_stub_fn(name, doc)
-
-    # Execute the code.  Catch BaseException so SystemExit and
-    # KeyboardInterrupt still produce a terminal frame.
-    import builtins
-
-    exec_globals: dict = {"__builtins__": builtins.__dict__, "__name__": "__main__"}
-    exec_globals.update(namespace)
-
-    # The tool namespace wins over this convenience name.
-    exec_globals.setdefault("ToolError", ToolError)
-
-    rc = 0
-    stderr_text = ""
+    job: Any | None = None
+    job_covers_self = False
+    stderr_stop = threading.Event()
+    proc: subprocess.Popen[str] | None = None
+    stderr_thread: threading.Thread | None = None
+    graceful = False
     try:
-        exec(compile(code, "<code_execution>", "exec"), exec_globals)
-    except BaseException as exc:  # noqa: BLE001 - terminal frame is mandatory
-        rc = _exit_code(exc)
-        if isinstance(exc, SystemExit):
-            # A clean exit is not an error; only a message is reported.
-            if isinstance(exc.code, str):
-                stderr_text = f"{exc.code}\n"
-            elif exc.code is None or isinstance(exc.code, int):
-                stderr_text = ""
+        if os.name == "nt":
+            job = _windows_kill_on_close_job()
+            if job is None:
+                warnings.warn(
+                    "codecell: could not create a Windows Job Object; "
+                    "termination of the supervisor may leave the executor running",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
             else:
-                stderr_text = f"{exc.code!r}\n"
-        else:
-            stderr_text = traceback.format_exc()
-    finally:
-        # A failing flush (closed channel, hostile state) must not cost the
-        # terminal frame.
-        with contextlib.suppress(BaseException):
-            captured_stdout.flush()
-        # Keep the end of stderr (the traceback), within the parent's cap.
-        stderr_text = _tail_utf8(stderr_text, MAX_OUTPUT_BYTES)
-        send_to_main(
-            {
-                "type": "done",
-                "protocol": PROTOCOL_VERSION,
-                "stdout": "",
-                "stderr": stderr_text,
-                "rc": rc,
-            }
+                job_covers_self = _assign_current_process_to_job(job)
+        try:
+            proc = subprocess.Popen(
+                _executor_command(),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                close_fds=True,
+            )
+        except OSError as exc:
+            write_host_line(
+                _json_line(
+                    {
+                        "type": "done",
+                        "protocol": PROTOCOL_VERSION,
+                        "stdout": "",
+                        "stderr": f"Could not start executor: {type(exc).__name__}: {exc}\n",
+                        "rc": 1,
+                    }
+                )
+            )
+            return
+        if job is not None and not job_covers_self and not _assign_pid_to_job(job, proc.pid):
+            warnings.warn(
+                "codecell: could not assign the executor to the Windows Job Object; "
+                "termination of the supervisor may leave the executor running",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            _close_windows_job(job)
+            job = None
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        stderr_thread = threading.Thread(
+            target=_forward_stderr,
+            args=(proc.stderr.fileno(), stderr_stop),
+            name="codecell-executor-stderr",
+            daemon=True,
         )
-
-
-if __name__ == "__main__":
-    main()
+        stderr_thread.start()
+        try:
+            init_internal = dumps(
+                {
+                    "kind": KIND_INIT,
+                    "protocol": INTERNAL_PROTOCOL_VERSION,
+                    "tools": raw_tools,
+                    "code": code,
+                }
+            )
+            proc.stdin.write(init_internal + "\n")
+            proc.stdin.flush()
+        except (OSError, ValueError):
+            pass
+        try:
+            graceful = _supervise(proc, proto_in, write_host_line, MAX_OUTPUT_BYTES)
+        except _HostGone:
+            graceful = False
+    finally:
+        if proc is not None:
+            _stop_executor(proc, linger=graceful)
+        if stderr_thread is not None:
+            stderr_stop.set()
+            join_seconds = (
+                _STDERR_JOIN_SECONDS if os.name == "posix" else _STDERR_WINDOWS_JOIN_SECONDS
+            )
+            stderr_thread.join(timeout=join_seconds)
+        if job is not None and not job_covers_self:
+            # The supervisor is not in the job; closing it kills the executor
+            # and any descendants that outlived the direct termination above.
+            _close_windows_job(job)

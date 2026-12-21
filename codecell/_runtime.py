@@ -17,10 +17,12 @@ import subprocess
 import sys
 import threading
 import time
+import warnings
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
+from ._ipc_bootstrap import _get_dumpable, _set_dumpable
 from ._types import CodeResult
 from ._wire import (
     MAX_TOOL_VALUE_BYTES,
@@ -101,8 +103,75 @@ _REAP_SECONDS = 5.0
 
 
 def _spawn_kwargs() -> dict[str, Any]:
-    """Return Popen kwargs that put the child in its own process group."""
+    """Return Popen kwargs that put the child in its own process group.
+
+    On Windows there is no session/group creation flag here: the IPC
+    supervisor owns a Job Object (``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE``)
+    that kills the executor tree when the supervisor dies.  The direct child
+    of the parent is still signalled on Windows.
+    """
     return {"start_new_session": True} if _IS_POSIX else {}
+
+
+_DUMPABLE_LOCK = threading.Lock()
+_DUMPABLE_DEPTH = 0
+_DUMPABLE_PRIOR: int | None = None
+
+
+@contextlib.contextmanager
+def _non_dumpable_parent() -> Iterator[None]:
+    """Keep the calling process non-dumpable while an IPC execution runs.
+
+    Linux only.  ``PR_SET_DUMPABLE=0`` stops the executor from reopening the
+    parent's pipe ends through ``/proc/<parent>/fd``.  It also disables core
+    dumps of the host process and ptrace/debugger attach while any call is
+    running.  A process-wide refcount holds the state across concurrent or
+    nested ``execute()`` calls and restores the prior value when the last one
+    exits.
+    """
+    global _DUMPABLE_DEPTH, _DUMPABLE_PRIOR
+    if not sys.platform.startswith("linux"):
+        yield
+        return
+    acquired = False
+    with _DUMPABLE_LOCK:
+        if _DUMPABLE_DEPTH == 0:
+            prior = _get_dumpable()
+            if prior is None:
+                warnings.warn(
+                    "codecell: could not read PR_GET_DUMPABLE; parent remains dumpable",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+            elif not _set_dumpable(0):
+                warnings.warn(
+                    "codecell: prctl(PR_SET_DUMPABLE, 0) failed; parent remains dumpable",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+            else:
+                _DUMPABLE_PRIOR = prior
+                acquired = True
+        else:
+            acquired = True
+        if acquired:
+            _DUMPABLE_DEPTH += 1
+    try:
+        yield
+    finally:
+        if acquired:
+            restore: int | None = None
+            with _DUMPABLE_LOCK:
+                _DUMPABLE_DEPTH -= 1
+                if _DUMPABLE_DEPTH == 0:
+                    restore = _DUMPABLE_PRIOR
+                    _DUMPABLE_PRIOR = None
+            if restore is not None and not _set_dumpable(restore):
+                warnings.warn(
+                    f"codecell: could not restore PR_SET_DUMPABLE to {restore}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
 
 
 def _bootstrap_command() -> list[str]:
@@ -154,7 +223,12 @@ def _group_alive(proc: subprocess.Popen[Any]) -> bool:
 
 
 def _signal_group(proc: subprocess.Popen[Any], sig: int) -> None:
-    """Signal the child's process group on POSIX, or the child elsewhere."""
+    """Signal the child's process group on POSIX, or the child on Windows.
+
+    On Windows the IPC supervisor is the direct child; terminating it makes
+    the OS close its Job Object and kill the executor tree when the Job
+    Object API worked (``codecell._ipc_bootstrap``).
+    """
     if _IS_POSIX:
         with contextlib.suppress(OSError):
             os.killpg(proc.pid, sig)
@@ -166,8 +240,11 @@ def _signal_group(proc: subprocess.Popen[Any], sig: int) -> None:
 def _terminate_group(proc: subprocess.Popen[Any], grace: float = _GRACE_SECONDS) -> None:
     """SIGTERM the child's group, wait, then SIGKILL survivors and reap.
 
-    On Windows only the direct child is signalled; grandchildren may
-    survive.  The leader's pid is pinned by the caller with
+    On Windows only the direct child is signalled; for
+    :class:`IpcSubprocessRuntime` that is the supervisor, whose Windows Job
+    Object also terminates the executor and its descendants when available.
+    If Job Object creation failed (warned by the supervisor), executor
+    grandchildren may survive.  The leader's pid is pinned by the caller with
     :func:`_pin_pidfd` so the group id cannot be recycled during teardown.
 
     Liveness is decided on the *group*, not the leader: both runtimes reap
@@ -803,62 +880,65 @@ class IpcSubprocessRuntime(BaseRuntime):
             for name, fn in namespace.items():
                 tool_docs[name] = getattr(fn, "__doc__", None)
 
-        # Spawn subprocess running the bootstrap script
-        proc = subprocess.Popen(
-            _bootstrap_command(),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            **_spawn_kwargs(),
-        )
-        pidfd = _pin_pidfd(proc.pid)
-        assert proc.stderr is not None
-        drain = _StderrDrain(proc.stderr)
-        drain.start()
-
-        result: CodeResult | None = None
-        try:
-            result = self._dispatch_loop(
-                proc,
-                code,
-                tool_docs,
-                namespace or {},
-                timeout,
-                max_tool_calls,
-                tool_timeout,
+        # The parent is non-dumpable while the child tree runs (Linux), so
+        # the executor cannot reopen the parent's pipe ends via /proc.
+        with _non_dumpable_parent():
+            # Spawn subprocess running the bootstrap script
+            proc = subprocess.Popen(
+                _bootstrap_command(),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                **_spawn_kwargs(),
             )
-        finally:
-            # Give the leader a bounded chance to finish its own shutdown
-            # (atexit handlers), then tear down anything left in the group.
-            # The nested finally keeps teardown running even when the
-            # exception that brought us here (e.g. KeyboardInterrupt) is
-            # still in flight.
+            pidfd = _pin_pidfd(proc.pid)
+            assert proc.stderr is not None
+            drain = _StderrDrain(proc.stderr)
+            drain.start()
+
+            result: CodeResult | None = None
             try:
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    proc.wait(timeout=_ATEXIT_SECONDS)
+                result = self._dispatch_loop(
+                    proc,
+                    code,
+                    tool_docs,
+                    namespace or {},
+                    timeout,
+                    max_tool_calls,
+                    tool_timeout,
+                )
             finally:
+                # Give the leader a bounded chance to finish its own shutdown
+                # (atexit handlers), then tear down anything left in the group.
+                # The nested finally keeps teardown running even when the
+                # exception that brought us here (e.g. KeyboardInterrupt) is
+                # still in flight.
                 try:
-                    _terminate_group(proc)
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        proc.wait(timeout=_ATEXIT_SECONDS)
                 finally:
                     try:
-                        # Descendants may have inherited stderr; only after
-                        # the group is gone is EOF guaranteed.
-                        drain.join(_REAP_SECONDS)
+                        _terminate_group(proc)
                     finally:
-                        _close_fd(pidfd)
+                        try:
+                            # Descendants may have inherited stderr; only after
+                            # the group is gone is EOF guaranteed.
+                            drain.join(_REAP_SECONDS)
+                        finally:
+                            _close_fd(pidfd)
 
-        assert result is not None
-        drained, clipped = drain.snapshot()
-        if not drained and not clipped:
-            return result
-        return CodeResult(
-            stdout=result.stdout,
-            stderr=_merge_stderr(drained, clipped, result.stderr),
-            return_code=result.return_code,
-            timed_out=result.timed_out,
-            timeout_tool=result.timeout_tool,
-        )
+            assert result is not None
+            drained, clipped = drain.snapshot()
+            if not drained and not clipped:
+                return result
+            return CodeResult(
+                stdout=result.stdout,
+                stderr=_merge_stderr(drained, clipped, result.stderr),
+                return_code=result.return_code,
+                timed_out=result.timed_out,
+                timeout_tool=result.timeout_tool,
+            )
 
     def _dispatch_loop(
         self,
