@@ -184,3 +184,36 @@ def test_sigterm_ignoring_child_is_sigkilled():
     elapsed = time.monotonic() - start
     assert result.timed_out is True
     assert elapsed < 10, f"teardown took {elapsed:.2f}s"
+
+
+def test_stderr_inheriting_grandchild_does_not_delay_normal_return(tmp_path):
+    """A descendant holding the executor's stderr open must not stall exit."""
+    pidfile = str(tmp_path / "pid")
+    runtime = _runtime("ipc")
+    code = (
+        "import subprocess, sys\n"
+        "p = subprocess.Popen(\n"
+        "    [sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+        "    stdout=subprocess.DEVNULL,\n"
+        ")\n"
+        f"open({pidfile!r}, 'w').write(str(p.pid))\n"
+        "sys.stderr.write('executor-stderr-before-exit\\n')\n"
+        "sys.stderr.flush()\n"
+        "print('ok')\n"
+    )
+    try:
+        start = time.monotonic()
+        result = runtime.execute(code, timeout=10)
+        elapsed = time.monotonic() - start
+        assert result.return_code == 0, result.stderr
+        assert result.stdout.strip() == "ok"
+        assert "executor-stderr-before-exit" in result.stderr
+        assert elapsed < 0.75, (
+            f"normal return took {elapsed:.2f}s with a stderr-holding grandchild"
+        )
+        pid = _read_pid(pidfile)
+        assert _wait_gone(pid), f"grandchild {pid} survived a normal return"
+    finally:
+        if os.path.exists(pidfile):
+            with open(pidfile) as fh:
+                _cleanup(int(fh.read()))

@@ -59,19 +59,29 @@ Process boundary
 The host protocol fds live only in the supervisor, which is marked
 non-dumpable on Linux (``prctl(PR_SET_DUMPABLE, 0)``) so the executor cannot
 open them through ``/proc/<supervisor>/fd``.  The executor is also marked
-non-dumpable so its own descendants cannot open the executor's data fds.  An
-executor with the same uid can still signal the supervisor (or the parent)
-and kill it; the host then observes a failure, never a forged success.  It
-can also inspect its own ``/proc/self`` state, like any same-uid process.
-This is a process separation, not a sandbox: resource limits, filesystem,
-network, and environment remain the caller's.
+non-dumpable so its own descendants cannot open the executor's data fds.
+While ``IpcSubprocessRuntime.execute()`` runs on Linux the calling parent is
+marked non-dumpable too (process-wide refcount, prior value restored in
+``finally``), so the executor cannot reopen the parent's pipe ends through
+``/proc/<parent>/fd``; this also disables core dumps and ptrace/debugger
+attach to the host process for the duration of the call.  An executor with
+the same uid can still signal the supervisor (or the parent) and kill it;
+the host then observes a failure, never a forged success.  It can also
+inspect its own ``/proc/self`` state, like any same-uid process.  This is a
+process separation, not a sandbox: resource limits, filesystem, network,
+and environment remain the caller's.
 
 The supervisor emits a host ``done`` for every path: the executor's final
 status, or an executor that exits without one (``os._exit``, a fatal signal,
-or a destroyed channel), using the same failure wording as before.  A
-timeout or host cancellation kills the whole process group (supervisor,
-executor, and in-group descendants); on Windows only the direct child of the
-host is signalled.
+missing output descriptor), using the same failure wording as before.  A
+timeout or host cancellation kills the whole process group on POSIX
+(supervisor, executor, and in-group descendants).  On Windows the host can
+signal only the direct child (the supervisor); the supervisor creates a Job
+Object with ``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`` and assigns itself (or,
+if that call fails, the executor) so terminating the supervisor kills the
+executor and its descendants.  If the Job Object API fails the supervisor
+warns and falls back to terminating the executor directly on normal exit;
+an externally killed supervisor then leaves the executor running.
 """
 
 from __future__ import annotations
@@ -81,10 +91,13 @@ import io
 import json
 import os
 import queue
+import select
 import signal
 import subprocess
 import sys
 import threading
+import time
+import warnings
 from collections.abc import Callable
 from typing import Any
 
@@ -113,6 +126,40 @@ KIND_EOF = "eof"
 _EXIT_WAIT_SECONDS = 1.0
 _EXECUTOR_ATEXIT_SECONDS = 1.7
 _STDERR_CHUNK = 65_536
+_STDERR_POLL_SECONDS = 0.05
+_STDERR_SHUTDOWN_DRAIN_SECONDS = 0.2
+_STDERR_JOIN_SECONDS = 0.5
+_STDERR_WINDOWS_JOIN_SECONDS = 0.25
+
+#: Supervisor event queue bound, matching the parent's 256-frame bound.
+_QUEUE_HIGH_WATER = 256
+#: Longest host frame line the supervisor buffers (a host ``result`` frame is
+#: capped at ``MAX_TOOL_VALUE_BYTES`` by the parent, with framing overhead).
+_MAX_HOST_LINE_CHARS = MAX_TOOL_VALUE_BYTES + 65_536
+#: Longest internal executor frame line the supervisor buffers (a ``call``
+#: frame is capped at ``MAX_TOOL_VALUE_BYTES``, a ``final`` stderr tail or an
+#: ``out`` chunk can grow under JSON escaping).
+_MAX_INTERNAL_LINE_CHARS = 2 * MAX_TOOL_VALUE_BYTES
+
+_PR_GET_DUMPABLE = 3
+_PR_SET_DUMPABLE = 4
+_SYS_PRCTL_BY_MACHINE = {
+    "x86_64": 157,
+    "aarch64": 167,
+    "armv7l": 172,
+    "i386": 172,
+    "i686": 172,
+    "ppc": 171,
+    "ppc64": 171,
+    "ppc64le": 171,
+    "riscv64": 258,
+    "s390x": 172,
+    "loongarch64": 218,
+}
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
+_PROCESS_SET_QUOTA = 0x0100
+_PROCESS_TERMINATE = 0x0001
 
 
 def _fd_limit() -> int:
@@ -175,19 +222,213 @@ def _reserve_protocol_channel() -> tuple[io.TextIOWrapper, io.TextIOWrapper]:
     )
 
 
-def _set_non_dumpable() -> None:
-    """Mark this process non-dumpable on Linux (best effort, no deps)."""
-    if not sys.platform.startswith("linux"):
-        return
+def _prctl(option: int, arg2: int) -> int | None:
+    """Call ``prctl(option, arg2, 0, 0, 0)`` through libc or the syscall.
+
+    Returns:
+        The raw return value (``-1`` on a failed call), or ``None`` when no
+        call is available on this platform/architecture.
+    """
     try:
         import ctypes
-
+    except ImportError:
+        return None
+    try:
         libc = ctypes.CDLL(None, use_errno=True)
-    except (OSError, ImportError):
-        return
-    pr_set_dumpable = 4
-    with contextlib.suppress(Exception):
-        libc.prctl(pr_set_dumpable, 0, 0, 0, 0)
+    except OSError:
+        libc = None
+    if libc is not None:
+        func = getattr(libc, "prctl", None)
+        if func is not None:
+            try:
+                func.restype = ctypes.c_int
+                func.argtypes = [
+                    ctypes.c_int,
+                    ctypes.c_ulong,
+                    ctypes.c_ulong,
+                    ctypes.c_ulong,
+                    ctypes.c_ulong,
+                ]
+                result = int(func(option, arg2, 0, 0, 0))
+                if result != -1:
+                    return result
+            except (AttributeError, OSError, TypeError, ValueError):
+                pass
+    try:
+        number = _SYS_PRCTL_BY_MACHINE.get(os.uname().machine)
+    except (AttributeError, OSError):
+        number = None
+    if number is None:
+        return None
+    try:
+        if libc is None:
+            import ctypes
+
+            libc = ctypes.CDLL(None, use_errno=True)
+        syscall = getattr(libc, "syscall", None)
+        if syscall is None:
+            return None
+        syscall.restype = ctypes.c_long
+        return int(syscall(number, option, arg2, 0, 0, 0))
+    except (AttributeError, ImportError, OSError, OverflowError, TypeError, ValueError):
+        return None
+
+
+def _get_dumpable() -> int | None:
+    """Return this process's Linux dumpable flag (0, 1, or 2), or ``None``."""
+    if not sys.platform.startswith("linux"):
+        return None
+    value = _prctl(_PR_GET_DUMPABLE, 0)
+    if value is None or value < 0:
+        return None
+    return value
+
+
+def _set_dumpable(value: int) -> bool:
+    """Set this process's Linux dumpable flag; return whether it succeeded."""
+    if not sys.platform.startswith("linux"):
+        return False
+    return _prctl(_PR_SET_DUMPABLE, value) == 0
+
+
+def _set_non_dumpable() -> bool:
+    """Mark this process non-dumpable on Linux.
+
+    Returns:
+        ``True`` when the process is now non-dumpable (``prctl`` succeeded);
+        ``False`` on non-Linux or when the call failed.  On Linux a failure
+        emits a :class:`RuntimeWarning` and leaves the process dumpable.
+    """
+    if not sys.platform.startswith("linux"):
+        return False
+    if _set_dumpable(0):
+        return True
+    warnings.warn(
+        "codecell: prctl(PR_SET_DUMPABLE, 0) failed; process remains dumpable",
+        RuntimeWarning,
+        stacklevel=2,
+    )
+    return False
+
+
+def _windows_kill_on_close_job() -> Any | None:
+    """Create a Windows Job Object that kills its processes when closed.
+
+    Returns:
+        An opaque ``(kernel32, handle)`` pair on success, or ``None`` off
+        Windows or when a Win32 call fails.
+    """
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+    except (ImportError, OSError):
+        return None
+    win_dll = getattr(ctypes, "WinDLL", None)
+    if win_dll is None:
+        return None
+
+    class _BasicLimitInformation(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _IoCounters(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    class _ExtendedLimitInformation(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _BasicLimitInformation),
+            ("IoInfo", _IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    try:
+        kernel32 = win_dll("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+        ]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetCurrentProcess.argtypes = []
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        handle = kernel32.CreateJobObjectW(None, None)
+        if not handle:
+            return None
+        info = _ExtendedLimitInformation()
+        info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok = kernel32.SetInformationJobObject(
+            handle,
+            _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        )
+        if not ok:
+            kernel32.CloseHandle(handle)
+            return None
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
+    return (kernel32, handle)
+
+
+def _assign_current_process_to_job(job: Any) -> bool:
+    """Try to put the current process (and future children) in *job*."""
+    kernel32, handle = job
+    try:
+        return bool(kernel32.AssignProcessToJobObject(handle, kernel32.GetCurrentProcess()))
+    except (AttributeError, OSError, TypeError, ValueError):
+        return False
+
+
+def _assign_pid_to_job(job: Any, pid: int) -> bool:
+    """Try to put process *pid* into *job*."""
+    kernel32, handle = job
+    try:
+        process = kernel32.OpenProcess(_PROCESS_SET_QUOTA | _PROCESS_TERMINATE, False, pid)
+        if not process:
+            return False
+        try:
+            return bool(kernel32.AssignProcessToJobObject(handle, process))
+        finally:
+            kernel32.CloseHandle(process)
+    except (AttributeError, OSError, TypeError, ValueError):
+        return False
+
+
+def _close_windows_job(job: Any) -> None:
+    """Close a Job Object handle (kills its remaining processes on Windows)."""
+    kernel32, handle = job
+    with contextlib.suppress(AttributeError, OSError, TypeError, ValueError):
+        kernel32.CloseHandle(handle)
 
 
 def _tail_utf8(text: str, max_bytes: int) -> str:
@@ -339,21 +580,90 @@ def _parse_internal_frame(line: str) -> dict[str, Any] | None:
     return msg
 
 
-def _forward_stderr(fd: int) -> None:
-    """Copy the executor's OS stderr pipe to the supervisor's stderr."""
+def _write_stderr(chunk: bytes) -> bool:
+    """Write all of *chunk* to fd 2; return whether it succeeded."""
+    view = memoryview(chunk)
+    while view:
+        try:
+            written = os.write(2, view)
+        except (OSError, ValueError):
+            return False
+        if written <= 0:
+            return False
+        view = view[written:]
+    return True
+
+
+def _forward_stderr_blocking(fd: int) -> None:
+    """Copy the executor's OS stderr pipe until EOF (no stop support)."""
     try:
         while True:
             chunk = os.read(fd, _STDERR_CHUNK)
             if not chunk:
                 return
-            view = memoryview(chunk)
-            while view:
-                written = os.write(2, view)
-                if written <= 0:
-                    return
-                view = view[written:]
+            if not _write_stderr(chunk):
+                return
     except (OSError, ValueError):
         return
+
+
+def _forward_stderr(fd: int, stop: threading.Event) -> None:
+    """Copy the executor's OS stderr pipe to the supervisor's stderr.
+
+    On POSIX the read is interruptible through *stop*: after the executor has
+    exited the thread drains what is already readable for a bounded time and
+    returns instead of waiting for EOF from a descendant that inherited the
+    write end.  On Windows pipes cannot be selected; the blocking copy runs
+    and the supervisor joins it with a short timeout.
+    """
+    if os.name != "posix":
+        _forward_stderr_blocking(fd)
+        return
+    try:
+        while not stop.is_set():
+            ready, _, _ = select.select([fd], [], [], _STDERR_POLL_SECONDS)
+            if not ready:
+                continue
+            chunk = os.read(fd, _STDERR_CHUNK)
+            if not chunk:
+                return
+            if not _write_stderr(chunk):
+                return
+        deadline = time.monotonic() + _STDERR_SHUTDOWN_DRAIN_SECONDS
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            ready, _, _ = select.select([fd], [], [], 0)
+            if not ready:
+                return
+            chunk = os.read(fd, _STDERR_CHUNK)
+            if not chunk:
+                return
+            if not _write_stderr(chunk):
+                return
+    except (OSError, ValueError):
+        return
+
+
+def _read_bounded_line(stream: Any, limit: int) -> str | None:
+    """Read one line of at most *limit* characters.
+
+    Returns:
+        The line (``""`` at EOF), or ``None`` when the line exceeded *limit*
+        and its remainder was discarded through the newline.
+    """
+    chunk = stream.readline(limit + 1)
+    if not chunk:
+        return ""
+    if chunk.endswith("\n"):
+        return chunk if len(chunk) <= limit else None
+    if len(chunk) <= limit:
+        return chunk  # EOF without a trailing newline
+    while True:
+        more = stream.readline(limit + 1)
+        if not more or more.endswith("\n"):
+            return None
 
 
 def _stop_executor(proc: subprocess.Popen[str], *, linger: bool) -> None:
@@ -404,12 +714,19 @@ def _supervise(
 
     events: queue.Queue[tuple[str, Any]] = queue.Queue()
 
+    def wait_for_queue() -> None:
+        while events.qsize() > _QUEUE_HIGH_WATER:
+            time.sleep(0.005)
+
     def read_host() -> None:
         try:
             while True:
-                line = proto_in.readline()  # type: ignore[attr-defined]
+                line = _read_bounded_line(proto_in, _MAX_HOST_LINE_CHARS)
+                if line is None:
+                    continue
                 if not line:
                     break
+                wait_for_queue()
                 events.put(("host", line))
         except (OSError, ValueError):
             pass
@@ -418,7 +735,13 @@ def _supervise(
     def read_exec() -> None:
         try:
             assert proc.stdout is not None
-            for line in proc.stdout:
+            while True:
+                line = _read_bounded_line(proc.stdout, _MAX_INTERNAL_LINE_CHARS)
+                if line is None:
+                    continue
+                if not line:
+                    break
+                wait_for_queue()
                 events.put(("exec", line))
         except (OSError, ValueError):
             pass
@@ -641,10 +964,24 @@ def main() -> None:
 
     from ._runtime import MAX_OUTPUT_BYTES
 
+    job: Any | None = None
+    job_covers_self = False
+    stderr_stop = threading.Event()
     proc: subprocess.Popen[str] | None = None
     stderr_thread: threading.Thread | None = None
     graceful = False
     try:
+        if os.name == "nt":
+            job = _windows_kill_on_close_job()
+            if job is None:
+                warnings.warn(
+                    "codecell: could not create a Windows Job Object; "
+                    "termination of the supervisor may leave the executor running",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+            else:
+                job_covers_self = _assign_current_process_to_job(job)
         try:
             proc = subprocess.Popen(
                 _executor_command(),
@@ -669,10 +1006,19 @@ def main() -> None:
                 )
             )
             return
+        if job is not None and not job_covers_self and not _assign_pid_to_job(job, proc.pid):
+            warnings.warn(
+                "codecell: could not assign the executor to the Windows Job Object; "
+                "termination of the supervisor may leave the executor running",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            _close_windows_job(job)
+            job = None
         assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
         stderr_thread = threading.Thread(
             target=_forward_stderr,
-            args=(proc.stderr.fileno(),),
+            args=(proc.stderr.fileno(), stderr_stop),
             name="codecell-executor-stderr",
             daemon=True,
         )
@@ -698,4 +1044,12 @@ def main() -> None:
         if proc is not None:
             _stop_executor(proc, linger=graceful)
         if stderr_thread is not None:
-            stderr_thread.join(timeout=_EXIT_WAIT_SECONDS)
+            stderr_stop.set()
+            join_seconds = (
+                _STDERR_JOIN_SECONDS if os.name == "posix" else _STDERR_WINDOWS_JOIN_SECONDS
+            )
+            stderr_thread.join(timeout=join_seconds)
+        if job is not None and not job_covers_self:
+            # The supervisor is not in the job; closing it kills the executor
+            # and any descendants that outlived the direct termination above.
+            _close_windows_job(job)
