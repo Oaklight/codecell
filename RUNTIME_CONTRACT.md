@@ -115,9 +115,11 @@ and kill the supervisor (or the parent) — the host then sees EOF/failure and n
 success; it can inspect its own `/proc/self` state; and on platforms without a dumpable
 control (non-Linux) same-uid procfs/debug inspection of the supervisor is not claimed to be
 blocked. Same-uid `/proc/<parent>/fd` access to the caller's own process is not changed by
-#21 (the parent is not made non-dumpable); at most it can inject a supervisor-bound tool
-result or read caller state where the OS ptrace policy allows, never a host `done` frame.
-The process separation is the enforcement mechanism for host frame ownership;
+#21 (the parent is not made non-dumpable); where the OS ptrace policy permits it (for
+example Linux Yama `ptrace_scope=0`), the executor can read caller state and access the
+parent's descriptors, which is a same-uid residual outside the supervisor split and is not
+claimed closed without the container backend. The process separation is the enforcement
+mechanism for host frame ownership;
 `PR_SET_DUMPABLE` closes the Linux `/proc/<supervisor>` reopen path. This is not a sandbox:
 filesystem, network, environment, resources, and signal authority between same-uid
 processes remain those of the caller (see `THREAT_MODEL.md`).

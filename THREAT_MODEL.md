@@ -60,10 +60,11 @@ non-dumpable so `/proc/<supervisor>/fd` reopening is denied. This is one enforce
 uid, filesystem, network, environment, and resources; it can signal/kill the supervisor or
 parent (the host observes a failure, never a forged success); and on non-Linux platforms
 the dumpable hardening is absent. The parent process itself is not marked non-dumpable;
-same-uid `/proc`/ptrace access to the parent (governed by OS Yama/ptrace policy) may read
-caller state or inject a supervisor-bound tool result, but cannot produce a host `done`
-frame. **T2** still requires a container backend (0.4.0) or an external sandbox — same-uid
-procfs/debug access and resource isolation are not fixed by the supervisor split.
+where OS ptrace policy permits it (for example Linux Yama `ptrace_scope=0`), same-uid
+`/proc`/ptrace access to the parent can read caller state and access the parent's
+descriptors. That is a same-uid residual outside the supervisor split. **T2** still requires
+a container backend (0.4.0) or an external sandbox — same-uid procfs/debug access, parent
+descriptors, and resource isolation are not fixed by the supervisor split.
 
 ## 4. The rule this document follows
 
