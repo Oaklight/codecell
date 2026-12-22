@@ -491,15 +491,29 @@ text plus a `symlink` field. Module #47 verifies this list for
    step. Each fetched wheel's SHA-256 is verified when provided.
 4. Budgets are enforced: package count, download bytes, unpacked wheel bytes
    (pre-checked from zip metadata and enforced while extracting), and
-   `Budgets.install_timeout` on every subprocess (`BudgetExceeded`).
+   `Budgets.install_timeout` on every subprocess (`BudgetExceeded`). The unzip
+   fallback also caps the total member count (`max_zip_members` constructor
+   keyword, default 20000; `BudgetExceeded`, `reason="member-count"`) and each
+   member's compression ratio (`max_compression_ratio`, default 200;
+   `DependencyError`, `reason="compression-ratio"`).
 5. The venv is created in `<root>/tmp/build-*/venv` with the stdlib `venv`
    module (with pip). If `ensurepip` is unavailable (for example Debian
    system Python), the error names the missing `python3-venv` package.
 6. Wheels are installed inside the venv with
    `pip --isolated install --no-index --no-deps --only-binary=:all:
    --find-links <staging wheels>` and no cache. If pip is absent, wheels are
-   unpacked into the venv's site-packages with path, symlink, special-file
-   and containment checks. Package code is never executed at install time.
+   unpacked into the venv's site-packages: member names are validated
+   (relative, no `..`, absolute path, drive letter, backslash or NUL; only the
+   `purelib`/`platlib`/`scripts`/`data`/`headers` `.data` schemes; no target
+   named `pyvenv.cfg` or `bin/python*`/`Scripts/python*`), symlink and
+   special-file members are refused, every target must not already exist or
+   be a symlink, parent directories are created without following symlinks,
+   `realpath` containment of the parent against the venv root is checked, and
+   files are opened `O_NOFOLLOW|O_CREAT|O_EXCL` on POSIX (`O_CREAT|O_EXCL`
+   elsewhere). The fallback rewrites `#!python` shebangs in `.data/scripts`
+   and generates `console_scripts` launchers from `entry_points.txt`. Package
+   code is never executed at install time. (`zipfile` truncates member names
+   at NUL while reading; `_zip_member_parts` also rejects NUL defensively.)
 7. A per-key lock file (`O_CREAT|O_EXCL`, created mode `0600`, carrying pid,
    timestamp and token; stale after `lock_stale_seconds`, default 600 s) makes
    provisioning exclusive. Concurrent callers wait for the winner and reuse

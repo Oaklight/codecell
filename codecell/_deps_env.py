@@ -82,7 +82,20 @@ Design
   wheels are downloaded/copied first, their SHA-256 is verified, and pip runs
   inside the venv with ``--isolated --no-index --no-deps --only-binary=:all:``
   and a timeout from ``Budgets.install_timeout``.  If pip is absent the wheels
-  are unpacked into the venv's site-packages with strict path checks.
+  are unpacked into the venv's site-packages with strict checks: member names
+  must be relative, have no ``..``, drive letter, backslash or NUL, use only
+  the purelib/platlib/scripts/data/headers ``.data`` schemes, and must not
+  collide with ``pyvenv.cfg`` or ``bin/python*``/``Scripts/python*``.  Symlink
+  and special-file members are refused; each target must not already exist
+  (not even as a dangling symlink), parent directories are created without
+  following symlinks and ``realpath`` containment is checked against the venv
+  root; the file is opened ``O_NOFOLLOW|O_CREAT|O_EXCL`` on POSIX
+  (``O_CREAT|O_EXCL`` elsewhere).  Member count (``max_zip_members``, default
+  20000), total unpacked bytes and per-member compression ratio
+  (``max_compression_ratio``, default 200) are capped.  The fallback also
+  rewrites ``#!python`` shebangs in ``.data/scripts`` and generates
+  ``console_scripts`` launchers from ``entry_points.txt`` using the final
+  interpreter path.
 
 * Platform notes: only Linux is verified during development.  Windows uses
   ``Scripts/python.exe`` and skips the POSIX owner/mode checks (group/world
@@ -578,16 +591,256 @@ def _member_target(
 
 
 def _ensure_within(base: str, target: str) -> None:
-    base_abs = os.path.abspath(base)
-    target_abs = os.path.abspath(target)
+    base_real = os.path.realpath(base)
+    target_real = os.path.realpath(target)
     try:
-        inside = os.path.commonpath([base_abs, target_abs]) == base_abs
+        inside = os.path.commonpath([base_real, target_real]) == base_real
     except ValueError:
         inside = False
     if not inside:
         raise DependencyError(
             f"wheel entry escapes the virtual environment: {target}", reason="unsafe-wheel"
         )
+
+
+def _check_wheel_target_name(venv_dir: str, target: str) -> None:
+    rel = os.path.relpath(target, venv_dir)
+    parts = rel.split(os.sep)
+    if not parts or parts[0] == os.pardir or "" in parts:
+        raise DependencyError(f"unsafe wheel target: {target}", reason="unsafe-wheel")
+    if len(parts) == 1 and parts[0].lower() == "pyvenv.cfg":
+        raise DependencyError(
+            f"wheel entry collides with pyvenv.cfg: {target}", reason="unsafe-wheel"
+        )
+    if (
+        len(parts) >= 2
+        and parts[0].lower() in ("bin", "scripts")
+        and parts[1].lower().startswith("python")
+    ):
+        raise DependencyError(
+            f"wheel entry collides with the interpreter: {target}", reason="unsafe-wheel"
+        )
+
+
+def _make_parent_dirs(venv_dir: str, target: str) -> None:
+    rel_parent = os.path.dirname(os.path.relpath(target, venv_dir))
+    current = venv_dir
+    if rel_parent not in ("", "."):
+        for part in rel_parent.split(os.sep):
+            if part in ("", ".", ".."):
+                raise DependencyError(
+                    f"unsafe path in wheel target: {target}", reason="unsafe-wheel"
+                )
+            current = os.path.join(current, part)
+            try:
+                st = os.lstat(current)
+            except FileNotFoundError:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(current, 0o755)
+                try:
+                    st = os.lstat(current)
+                except OSError as exc:
+                    raise DependencyError(
+                        f"cannot inspect wheel target directory {current}: {exc}",
+                        reason="unsafe-wheel",
+                    ) from exc
+            except OSError as exc:
+                raise DependencyError(
+                    f"cannot inspect wheel target directory {current}: {exc}",
+                    reason="unsafe-wheel",
+                ) from exc
+            if stat.S_ISLNK(st.st_mode):
+                raise DependencyError(
+                    f"refusing to write through symlink in venv: {current}",
+                    reason="unsafe-wheel",
+                )
+            if not stat.S_ISDIR(st.st_mode):
+                raise DependencyError(
+                    f"wheel target parent is not a directory: {current}",
+                    reason="unsafe-wheel",
+                )
+    base_real = os.path.realpath(venv_dir)
+    parent_real = os.path.realpath(os.path.dirname(target))
+    try:
+        inside = os.path.commonpath([base_real, parent_real]) == base_real
+    except ValueError:
+        inside = False
+    if not inside:
+        raise DependencyError(
+            f"wheel entry escapes the virtual environment: {target}", reason="unsafe-wheel"
+        )
+
+
+def _open_new_file(path: str, mode: int = 0o644) -> int:
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise DependencyError(
+            f"cannot inspect wheel target {path}: {exc}", reason="unsafe-wheel"
+        ) from exc
+    else:
+        raise DependencyError(
+            f"refusing to overwrite existing path in venv: {path}", reason="unsafe-wheel"
+        )
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if os.name == "posix":
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    else:
+        flags |= getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(path, flags, mode)
+    except FileExistsError as exc:
+        raise DependencyError(
+            f"refusing to overwrite existing path in venv: {path}", reason="unsafe-wheel"
+        ) from exc
+    except OSError as exc:
+        raise DependencyError(f"cannot create {path}: {exc}", reason="unsafe-wheel") from exc
+    if os.name == "posix":
+        with contextlib.suppress(OSError):
+            os.fchmod(fd, mode)
+    return fd
+
+
+def _check_compression_ratio(info: zipfile.ZipInfo, max_ratio: float) -> None:
+    if info.file_size <= 0:
+        return
+    if info.compress_size <= 0 or (info.file_size / info.compress_size) > max_ratio:
+        raise DependencyError(
+            f"wheel member {info.filename!r} exceeds the compression ratio limit",
+            reason="compression-ratio",
+        )
+
+
+def _rewrite_script_shebang(path: str, interpreter: str) -> None:
+    try:
+        with open(path, "rb") as handle:
+            first = handle.readline(1024)
+    except OSError:
+        return
+    if first.rstrip(b"\r\n") != b"#!python":
+        return
+    tmp_path = f"{path}.codecell-tmp-{uuid.uuid4().hex}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if os.name == "posix":
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    else:
+        flags |= getattr(os, "O_BINARY", 0)
+    out_fd = os.open(tmp_path, flags, 0o755)
+    try:
+        if os.name == "posix":
+            with contextlib.suppress(OSError):
+                os.fchmod(out_fd, 0o755)
+        with os.fdopen(out_fd, "wb") as dest:
+            out_fd = -1
+            dest.write(b"#!" + os.fsencode(interpreter) + b"\n")
+            with open(path, "rb") as source:
+                source.readline()
+                shutil.copyfileobj(source, dest, _HASH_CHUNK)
+        os.replace(tmp_path, path)
+    except BaseException:
+        if out_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(out_fd)
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        raise
+
+
+def _parse_entry_points(text: str) -> list[tuple[str, str]]:
+    section = ""
+    scripts: list[tuple[str, str]] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip()
+            continue
+        if section != "console_scripts":
+            continue
+        name, sep, target = line.partition("=")
+        if not sep:
+            continue
+        name = name.strip()
+        target = target.split("[", 1)[0].strip()
+        if name and target:
+            scripts.append((name, target))
+    return scripts
+
+
+def _console_script_body(spec: str) -> str:
+    if ":" not in spec:
+        raise DependencyError(f"invalid console_scripts entry {spec!r}", reason="unsafe-wheel")
+    module_name, _, attr = spec.partition(":")
+    module_name = module_name.strip()
+    attr = attr.strip()
+    module_parts = module_name.split(".")
+    attr_parts = attr.split(".")
+    if (
+        not module_name
+        or not attr
+        or any(not part.isidentifier() for part in [*module_parts, *attr_parts])
+    ):
+        raise DependencyError(f"invalid console_scripts entry {spec!r}", reason="unsafe-wheel")
+    call = ".".join(attr_parts)
+    return (
+        "import re\n"
+        "import sys\n"
+        f"from {module_name} import {attr_parts[0]}\n"
+        "if __name__ == '__main__':\n"
+        "    sys.argv[0] = re.sub(r'(-script\\.pyw?|\\.exe)?$', '', sys.argv[0])\n"
+        f"    sys.exit({call}())\n"
+    )
+
+
+def _install_console_scripts(
+    venv_dir: str, site_packages: str, scripts_dir: str, interpreter: str
+) -> int:
+    try:
+        entries = sorted(os.listdir(site_packages))
+    except OSError:
+        return 0
+    written = 0
+    for entry in entries:
+        if not entry.endswith(".dist-info"):
+            continue
+        ep_path = os.path.join(site_packages, entry, "entry_points.txt")
+        try:
+            info = os.lstat(ep_path)
+        except OSError:
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            continue
+        if info.st_size > 1024 * 1024:
+            raise DependencyError(
+                f"entry_points.txt is too large: {ep_path}", reason="unsafe-wheel"
+            )
+        try:
+            with open(ep_path, encoding="utf-8") as handle:
+                text = handle.read()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise DependencyError(
+                f"invalid entry_points.txt {ep_path}: {exc}", reason="unsafe-wheel"
+            ) from exc
+        for name, spec in _parse_entry_points(text):
+            if not name or name in (".", "..") or any(ch in name for ch in "/\\\x00"):
+                raise DependencyError(
+                    f"unsafe console script name {name!r}", reason="unsafe-wheel"
+                )
+            script_name = name if os.name == "posix" else f"{name}.py"
+            path = os.path.join(scripts_dir, script_name)
+            _check_wheel_target_name(venv_dir, path)
+            _make_parent_dirs(venv_dir, path)
+            _ensure_within(venv_dir, path)
+            body = f"#!{interpreter}\n" + _console_script_body(spec)
+            mode = 0o755 if os.name == "posix" else 0o644
+            fd = _open_new_file(path, mode)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(body.encode("utf-8"))
+            written += 1
+    return written
 
 
 def _hostname() -> str:
@@ -725,6 +978,8 @@ class EnvironmentCache:
         lock_stale_seconds: float = 600.0,
         lease_heartbeat: float = 30.0,
         lease_stale_seconds: float = 180.0,
+        max_zip_members: int = 20000,
+        max_compression_ratio: float = 200.0,
     ) -> None:
         if not isinstance(config, DepsConfig):
             raise TypeError("config must be a DepsConfig")
@@ -734,6 +989,8 @@ class EnvironmentCache:
         self._lock_stale_seconds = float(lock_stale_seconds)
         self._lease_heartbeat = max(0.001, float(lease_heartbeat))
         self._lease_stale_seconds = float(lease_stale_seconds)
+        self._max_zip_members = int(max_zip_members)
+        self._max_compression_ratio = float(max_compression_ratio)
         root = config.cache_dir if config.cache_dir else default_cache_root()
         self._root = os.path.abspath(os.path.expanduser(root))
         _prepare_root(self._root)
@@ -988,21 +1245,35 @@ class EnvironmentCache:
         _ensure_within(venv_dir, site_packages)
         _ensure_within(venv_dir, scripts_dir)
         limit = self._config.budgets.max_unpacked_bytes
+        max_members = self._max_zip_members
+        max_ratio = self._max_compression_ratio
         total_written = 0
+        member_count = 0
         for wheel_path in wheel_paths:
             try:
                 with zipfile.ZipFile(wheel_path) as archive:
                     for info in archive.infolist():
-                        if info.is_dir():
-                            continue
+                        member_count += 1
+                        if member_count > max_members:
+                            raise BudgetExceeded(
+                                f"wheel archive member count {member_count} exceeds "
+                                f"max_zip_members {max_members}",
+                                reason="member-count",
+                            )
                         _check_member_mode(info)
                         parts = _zip_member_parts(info.filename)
+                        if info.is_dir():
+                            continue
+                        _check_compression_ratio(info, max_ratio)
                         target, executable = _member_target(
                             parts, site_packages, scripts_dir, venv_dir
                         )
+                        _check_wheel_target_name(venv_dir, target)
+                        _make_parent_dirs(venv_dir, target)
                         _ensure_within(venv_dir, target)
-                        os.makedirs(os.path.dirname(target), exist_ok=True)
-                        with archive.open(info) as source, open(target, "wb") as dest:
+                        mode = 0o755 if executable and os.name == "posix" else 0o644
+                        fd = _open_new_file(target, mode)
+                        with os.fdopen(fd, "wb") as dest, archive.open(info) as source:
                             while chunk := source.read(_HASH_CHUNK):
                                 total_written += len(chunk)
                                 if total_written > limit:
@@ -1011,13 +1282,14 @@ class EnvironmentCache:
                                         reason="unpacked-size",
                                     )
                                 dest.write(chunk)
-                        if executable and os.name == "posix":
-                            os.chmod(target, 0o755)
+                        if executable:
+                            _rewrite_script_shebang(target, interpreter)
             except zipfile.BadZipFile as exc:
                 raise DependencyError(
                     f"invalid wheel archive {os.path.basename(wheel_path)}",
                     reason="invalid-wheel",
                 ) from exc
+        _install_console_scripts(venv_dir, site_packages, scripts_dir, interpreter)
 
     def _build_and_install(
         self,

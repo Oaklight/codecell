@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -19,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from codecell._deps_env import EnvironmentCache, default_cache_root
+from codecell._deps_env import EnvironmentCache, _zip_member_parts, default_cache_root
 from codecell._deps_types import (
     BudgetExceeded,
     Budgets,
@@ -738,3 +739,207 @@ def test_stale_lease_without_local_pid_is_ignored(tmp_path: Path) -> None:
         clock.advance(1.0)
     assert cache.sweep(force=True) == 1
     assert not entry.exists()
+
+
+def _make_raw_wheel(
+    wheelhouse: Path,
+    members: list[tuple[str, bytes, int | None]],
+    *,
+    name: str = "rawpkg",
+    version: str = "1.0.0",
+) -> tuple[ResolvedWheel, Path]:
+    filename = f"{name}-{version}-py3-none-any.whl"
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for member_name, data, mode in members:
+            info = zipfile.ZipInfo(member_name)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            if mode is not None:
+                info.external_attr = mode << 16
+            archive.writestr(info, data)
+    raw = buffer.getvalue()
+    wheelhouse.mkdir(parents=True, exist_ok=True)
+    path = wheelhouse / filename
+    path.write_bytes(raw)
+    wheel = ResolvedWheel(
+        name=name,
+        version=version,
+        filename=filename,
+        sha256=hashlib.sha256(raw).hexdigest(),
+        size=len(raw),
+    )
+    return wheel, path
+
+
+def _venv_like(tmp_path: Path) -> tuple[Path, Path, Path]:
+    venv = tmp_path / "venv"
+    site = venv / "lib" / "python3.12" / "site-packages"
+    scripts = venv / "bin"
+    site.mkdir(parents=True)
+    scripts.mkdir()
+    return venv, site, scripts
+
+
+def _unzip_wheel(
+    tmp_path: Path,
+    venv: Path,
+    site: Path,
+    scripts: Path,
+    wheel_path: Path,
+    *,
+    wheelhouse: Path | None = None,
+    **kwargs: object,
+) -> EnvironmentCache:
+    def runner(argv: list[str], *, timeout: float = 0.0) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 0, stdout=f"{site}\n{scripts}\n", stderr="")
+
+    cache = EnvironmentCache(
+        _config(tmp_path / "cache", wheelhouse=str(wheelhouse or wheel_path.parent)),
+        time_fn=FakeClock(),
+        command_runner=runner,
+        **kwargs,  # type: ignore[arg-type]
+    )
+    cache._unzip_install(str(venv), "fake-python", [str(wheel_path)])
+    return cache
+
+
+@pytest.mark.parametrize(
+    "member_name",
+    [
+        "../escape.py",
+        "/absolute.py",
+        "C:evil.py",
+        "C:/evil.py",
+        "dir\\evil.py",
+        "pkg/../../escape.py",
+    ],
+)
+def test_unzip_rejects_unsafe_member_names(tmp_path: Path, member_name: str) -> None:
+    wheelhouse = tmp_path / "wheels"
+    venv, site, scripts = _venv_like(tmp_path)
+    _, wheel_path = _make_raw_wheel(wheelhouse, [(member_name, b"x", None)])
+    with pytest.raises(DependencyError) as excinfo:
+        _unzip_wheel(tmp_path, venv, site, scripts, wheel_path, wheelhouse=wheelhouse)
+    assert excinfo.value.reason == "unsafe-wheel"
+    assert not (tmp_path / "escape.py").exists()
+    assert not (site / "escape.py").exists()
+
+
+def test_zip_member_parts_rejects_nul() -> None:
+    with pytest.raises(DependencyError) as excinfo:
+        _zip_member_parts("evil\x00.py")
+    assert excinfo.value.reason == "unsafe-wheel"
+
+
+def test_unzip_rejects_symlink_and_fifo_members(tmp_path: Path) -> None:
+    wheelhouse = tmp_path / "wheels"
+    for index, mode in enumerate((stat.S_IFLNK | 0o777, stat.S_IFIFO | 0o644)):
+        venv, site, scripts = _venv_like(tmp_path / f"case{index}")
+        _, wheel_path = _make_raw_wheel(
+            wheelhouse,
+            [("mymod.py", b"target", mode)],
+            name=f"rawpkg{index}",
+        )
+        with pytest.raises(DependencyError) as excinfo:
+            _unzip_wheel(tmp_path, venv, site, scripts, wheel_path, wheelhouse=wheelhouse)
+        assert excinfo.value.reason == "unsafe-wheel"
+        assert not (site / "mymod.py").exists()
+
+
+def test_unzip_rejects_unknown_data_scheme(tmp_path: Path) -> None:
+    wheelhouse = tmp_path / "wheels"
+    venv, site, scripts = _venv_like(tmp_path)
+    _, wheel_path = _make_raw_wheel(
+        wheelhouse,
+        [("rawpkg-1.0.0.data/unknown/mymod.py", b"x", None)],
+    )
+    with pytest.raises(DependencyError) as excinfo:
+        _unzip_wheel(tmp_path, venv, site, scripts, wheel_path, wheelhouse=wheelhouse)
+    assert excinfo.value.reason == "unsafe-wheel"
+
+
+def test_unzip_refuses_overwrite_through_symlink(tmp_path: Path) -> None:
+    wheelhouse = tmp_path / "wheels"
+    host = tmp_path / "host-script"
+    host.write_bytes(b"host script\n")
+    venv, site, scripts = _venv_like(tmp_path)
+    (scripts / "python").symlink_to(host)
+    _, wheel_path = _make_raw_wheel(
+        wheelhouse,
+        [(".data/scripts/python", b"#!python\nprint(1)\n", stat.S_IFREG | 0o755)],
+    )
+    with pytest.raises(DependencyError) as excinfo:
+        _unzip_wheel(tmp_path, venv, site, scripts, wheel_path, wheelhouse=wheelhouse)
+    assert excinfo.value.reason == "unsafe-wheel"
+    assert host.read_bytes() == b"host script\n"
+
+    host_file = tmp_path / "host-module"
+    host_file.write_bytes(b"host module\n")
+    site2 = tmp_path / "venv2" / "lib" / "python3.12" / "site-packages"
+    scripts2 = tmp_path / "venv2" / "bin"
+    site2.mkdir(parents=True)
+    scripts2.mkdir()
+    (site2 / "mymod.py").symlink_to(host_file)
+    _, wheel2 = _make_raw_wheel(
+        wheelhouse,
+        [("mymod.py", b"wheel module\n", None)],
+        name="rawpkg2",
+    )
+    with pytest.raises(DependencyError) as excinfo2:
+        _unzip_wheel(tmp_path, tmp_path / "venv2", site2, scripts2, wheel2, wheelhouse=wheelhouse)
+    assert excinfo2.value.reason == "unsafe-wheel"
+    assert host_file.read_bytes() == b"host module\n"
+
+
+def test_unzip_refuses_pyvenv_cfg_and_interpreter_collisions(tmp_path: Path) -> None:
+    wheelhouse = tmp_path / "wheels"
+    cases = [
+        (".data/data/pyvenv.cfg", "pyvenv.cfg"),
+        (".data/data/bin/python3", "python3"),
+    ]
+    for index, (member_name, leaf) in enumerate(cases):
+        venv, site, scripts = _venv_like(tmp_path / f"case{index}")
+        _, wheel_path = _make_raw_wheel(
+            wheelhouse,
+            [(member_name, b"evil\n", None)],
+            name=f"rawpkg{index}",
+        )
+        with pytest.raises(DependencyError) as excinfo:
+            _unzip_wheel(tmp_path, venv, site, scripts, wheel_path, wheelhouse=wheelhouse)
+        assert excinfo.value.reason == "unsafe-wheel"
+        assert not (venv / leaf).exists()
+        assert not (venv / "bin" / leaf).exists()
+
+
+def test_unzip_member_count_cap(tmp_path: Path) -> None:
+    wheelhouse = tmp_path / "wheels"
+    venv, site, scripts = _venv_like(tmp_path)
+    _, wheel_path = _make_raw_wheel(
+        wheelhouse,
+        [(f"mod{i}.py", b"x", None) for i in range(3)],
+    )
+    with pytest.raises(BudgetExceeded) as excinfo:
+        _unzip_wheel(
+            tmp_path,
+            venv,
+            site,
+            scripts,
+            wheel_path,
+            wheelhouse=wheelhouse,
+            max_zip_members=2,
+        )
+    assert excinfo.value.reason == "member-count"
+    assert not (site / "mod2.py").exists()
+
+
+def test_unzip_compression_ratio_cap(tmp_path: Path) -> None:
+    wheelhouse = tmp_path / "wheels"
+    venv, site, scripts = _venv_like(tmp_path)
+    _, wheel_path = _make_raw_wheel(
+        wheelhouse,
+        [("bomb.py", b"\x00" * 200_000, None)],
+    )
+    with pytest.raises(DependencyError) as excinfo:
+        _unzip_wheel(tmp_path, venv, site, scripts, wheel_path, wheelhouse=wheelhouse)
+    assert excinfo.value.reason == "compression-ratio"
+    assert not (site / "bomb.py").exists()
