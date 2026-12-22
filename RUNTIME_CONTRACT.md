@@ -548,73 +548,240 @@ side reaches across the wire.
 |---|---|---|
 | Frame integrity across a shared interpreter | #21 | Implemented: supervisor/executor split, data-only internal channel, host frames built only by the supervisor, Linux non-dumpable (supervisor, executor, and calling parent during `execute()`), Windows Job Object with fallback, bounded supervisor queues. Residual same-uid kill/parent-proc after restore, non-Linux dumpable gaps, and Windows Job Object API failure are documented in §3 |
 
-## 10. Dependency manifests (#44)
+## 10. Dependency environments (epic #43, #45)
 
-Dependency input is data, not instructions. `parse_manifest` accepts only
-PEP 508 requirements and two manifest shapes: `requirements.txt` text and
-`pyproject.toml` text (`[project].dependencies` plus one named
-`[project.optional-dependencies]` group). Everything that could change where
-code comes from or what runs at install time is refused with
-`ManifestRejected` and a `.package`/`.reason` pair:
+This section covers `codecell._deps_env` (`EnvironmentCache`). It does not
+change the execution contract in §2–§7. codecell provisions disposable virtual
+environments for caller-declared dependencies and never modifies the host
+interpreter or its site-packages.
 
-| Refused form | Reason code |
-|---|---|
-| direct URLs (`name @ https://...`, bare URLs) | `url` |
-| VCS (`git+`, `hg+`, `svn+`, `bzr+`) | `vcs` |
-| local paths, `file:`, editable installs | `path`, `editable` |
-| nested `-r`/`-c` files | `nested_file` |
-| index options (`-i`, `--index-url`, `--extra-index-url`, `-f`, `--find-links`, `--no-index`, `--trusted-host`) | `index_option` |
-| any other option (`--pre`, `-U`, stray `--hash`) | `option` |
-| malformed requirement, specifier, or `--hash` digest | `bad_requirement` |
-| invalid or unknown marker variable | `bad_marker` |
-| invalid or unsupported TOML | `bad_toml` |
+### Configuration and immutability
 
-Markers are evaluated against the current interpreter; entries whose marker is
-false are dropped. Names and extras are normalised per PEP 503/PEP 685.
-`extra` comparisons in markers normalise both sides, including `in`/`not in`.
-Hashes are accepted only as trailing `--hash=sha256|sha384|sha512:...` options
-on a requirement and all three algorithms are enforced: index-advertised
-digests filter candidates, and when a pinned algorithm is not advertised the
-wheel is downloaded to hash and verify it. Manifest and metadata size caps,
-marker nesting depth, and TOML nesting depth are bounded; an oversized manifest
-is rejected with reason `too_large`.
+- `EnvironmentCache` takes the frozen `DepsConfig` at construction and keeps
+  it. It exposes read-only properties (`config`, `cache_root`, and internal
+  `_config`) and no setters. Raw `OSError` during construction is mapped to
+  `DependencyError` (`reason="cache-init-failed"`). Constructor test seams
+  (`time_fn`, `wheel_source`, `command_runner`, lock/lease timings, unzip
+  limits) are keyword-only and documented on the class.
+- Environment variables are read once by `_deps_integrity.load_config` (#47),
+  not by `EnvironmentCache`. `config.cache_dir` overrides the default root.
+- Default cache root: `$XDG_CACHE_HOME/codecell` or `~/.cache/codecell` on
+  Linux (also used for other POSIX systems); `~/Library/Caches/codecell` on
+  macOS; `%LOCALAPPDATA%\codecell\Cache` on Windows.
 
-`resolve` is wheel-only and never installs or executes package code. It uses
-one index (`index_url`, PyPI by default; HTTPS for public hosts, plain HTTP only
-for localhost/127.0.0.1/::1; the index URL rejects userinfo, query, fragment,
-and private hosts). Every fetch URL — from JSON, HTML anchors, or a redirect —
-is validated before opening: HTTPS for public hosts, HTTP only for loopback,
-and no `file:`/`ftp:`/`data:`/private/loopback/link-local hosts; redirects
-follow the same policy, so a CDN redirect to another HTTPS host is allowed.
-It reads PEP 691 JSON or PEP 503 HTML with a linear bounded HTML parser (anchor
-and attribute caps, deadline checks), uses PEP 658 metadata when exposed and
-verifies the bytes against the advertised digest; a missing or mismatched
-digest falls back to downloading the wheel. Wheel downloads are clamped to
-`_MAX_WHEEL_BYTES`, metadata bytes count against `max_download_bytes`, and the
-install deadline is passed to HTTP reads and parsers. No sdist is fetched or
-built. Candidates are filtered by PEP 425 tags for the current
-interpreter/platform (CPython including free-threaded `cpXYt` ABI, PyPy ABI tags,
-manylinux down to the `manylinux_2_5` floor, musllinux only when the running
-interpreter uses musl, macOS 10.4 floor, Windows, pure `py3-none-any`), numeric
-PEP 427 build tags, and by `Requires-Python` (index field and metadata; an
-invalid specifier skips that candidate). Yanked files are ignored unless an
-exact pin selects them; prereleases are excluded unless a specifier mentions
-one or only prereleases remain. `Requires-Dist` is resolved transitively with
-extras and markers using bounded backtracking and conflict-driven candidate
-narrowing (fixed backtrack and step limits, scaled with `max_packages`);
-incompatible constraints raise `ResolutionError(reason="conflict")`, missing or
-incompatible wheels raise `ResolutionError(reason="no_wheel")`. `Budgets` caps
-package count, download bytes (including PEP 658 metadata), unpacked metadata
-bytes (`max_unpacked_bytes`), and total resolution time; overruns raise
-`BudgetExceeded`. `offline_wheelhouse` resolves only from regular local `*.whl`
-files (symlinks refused; files opened with `O_NOFOLLOW`, size and digest
-re-checked after reading, changes raise `ResolutionError(reason="bad_wheel")`)
-and performs no network access. Wheel METADATA extraction requires exactly one
-matching `*.dist-info/METADATA`, streams with a byte cap, and converts
-zip/zlib/runtime errors to `ResolutionError(reason="bad_wheel")`. The index
-layer is injectable (`Index` protocol with `list_files`/`fetch_metadata`/
-`fetch_wheel`; methods may accept an optional `deadline` keyword), so unit tests
-run with a fake index and no network.
+### Cache layout and permissions
+
+- Key: the entry directory name `<key>` is the first 24 hex characters of the
+  SHA-256 of the JSON-encoded key inputs; the manifest keeps the full 64-hex
+  digest. Key inputs have `format_version` (`2`), runtime facts from the
+  running interpreter (`implementation`, full `python` version, normalised
+  `platform`, `abi` from `SOABI`/cache tag, `libc` from `platform.libc_ver()`,
+  `pip_version`), `ResolvedSet.spec_hash()` and `wheel_digests` (a SHA-256 over
+  the sorted wheel name/version/filename/sha256 lines). `_key_inputs` rejects
+  a resolved set whose implementation, Python major.minor or normalised
+  platform differs from the running interpreter
+  (`DependencyError`, `reason="interpreter-mismatch"`).
+- Layout: `<root>/envs/<key>/venv/`, `<root>/envs/<key>/manifest.json`,
+  `<root>/envs/<key>/building` (build marker until publish),
+  `<root>/envs/<key>/inuse/<pid>-<token>` (transient lease markers),
+  `<root>/locks/<key>.lock`, `<root>/tmp/build-<key>-*/` (temporary wheel
+  download area), `<root>/last_sweep`.
+- On POSIX the root must be a real directory (not a symlink), owned by the
+  effective uid, and not group- or world-writable (`st_mode & 0o022 == 0`).
+  New cache directories are created mode `0700`. A root failing these checks
+  is refused with `DependencyError` (`cache-root-owner` /
+  `cache-root-permissions` / `cache-root-invalid`).
+- A configured `wheelhouse` that exists is refused the same way on POSIX: it
+  must not be a symlink or non-directory (`wheelhouse-invalid`), must be owned
+  by the effective uid (`wheelhouse-owner`) and must not be group- or
+  world-writable (`wheelhouse-permissions`). A missing wheelhouse is not
+  refused at construction; fetching from it fails with `wheel-missing` (or
+  `OfflineMiss` offline).
+- On Windows the POSIX owner/mode checks do not apply (owner/mode bits are
+  not meaningful there); the root must still be a real directory. Directory
+  ACLs are left to the deployment.
+
+### Entry manifest
+
+`manifest.json` uses the canonical entry-manifest API from `_deps_integrity`
+(see §11.3; the cache owner does not define a separate format). Publish removes
+the `building` marker first, then calls `write_entry_manifest(entry_dir,
+key=<full key>, extra={...})`; because the canonical writer scans every path
+except `manifest.json`, the marker must be gone before hashing. `created` and
+`last_used` are then stamped from the cache clock (`time_fn`) by reading the
+canonical manifest and atomically replacing it, so injected clocks stay
+deterministic for TTLs; the canonical `files` list is unchanged. Venvs are not
+relocatable, so the venv is built directly at its final path `envs/<key>/venv`
+under the per-key lock; entry-point script shebangs and `activate` scripts
+therefore contain the final interpreter path. Wheel-provided scripts work
+because paths are final; `python -m` is always safe. Extra top-level keys are
+`version` (`1`), `key_inputs` (`format_version`, `implementation`, `python`,
+`platform`, `abi`, `libc`, `pip_version`, `spec_hash`, `wheel_digests`),
+`interpreter` (relative path), and `wheels` (name, version, filename, sha256).
+Canonical fields are `format` (`1`), `created`, `last_used`, `key` (full
+64-hex digest whose first 24 characters name the directory), and `files`.
+`files` lists every regular file and symlink below the entry except the root
+`manifest.json`, including bytecode, sorted by POSIX-style relative path.
+Regular files carry `sha256` and `size`; symlinks carry only `symlink` holding
+the relative target when it stays inside the entry or `"external"` for
+absolute/escaping targets (never the raw absolute path).
+`read_entry_manifest` validates strictly and non-finite timestamps invalidate
+an entry. Manifest write/replace failures raise `DependencyError`
+(`reason="manifest-write-failed"`), including canonical tree/write
+`IntegrityError` during publish. `verify_cache_entry` checks the list
+(§11.3).
+
+### Provisioning (atomic, wheel-only)
+
+1. A cache hit requires a valid canonical manifest whose full key is recomputed
+   from `key_inputs`, whose 24-hex prefix matches the directory name, an
+   existing interpreter, and neither TTL expired. Before reuse the entry is
+   verified with `verify_cache_entry` (re-hashing the whole tree on every
+   unleased hit; point-in-time), then `last_used` is updated via
+   `touch_entry_manifest`. On `IntegrityError` the entry is discarded and
+   rebuilt once; if verification still fails after the rebuild,
+   `DependencyError` is raised with `reason="integrity-failed"`. Entries with
+   a live lease skip re-verification on hit because their transient `inuse/`
+   markers are inside the entry; a new lease verifies before its marker is
+   written.
+2. A miss in offline mode requires every wheel to exist in
+   `config.wheelhouse`; otherwise `OfflineMiss` is raised before any fetch or
+   network attempt. Offline mode ignores an injected `WheelSource` and uses
+   only `config.wheelhouse`.
+3. Wheels are fetched through the injectable `WheelSource` protocol
+   (`fetch(wheel, dest_dir, *, timeout=None, max_bytes=None) -> local path`).
+   The remaining run deadline and remaining download-byte budget are passed to
+   each fetch; the default source copies from `config.wheelhouse` while
+   enforcing both, and the caller enforces them again after fetch. The
+   networked source belongs to the integration step. Every fetched wheel must
+   carry a valid 64-character lowercase hex `sha256`: an empty digest raises
+   `DependencyError` (`reason="no_digest"`), any malformed value raises
+   `DependencyError` (`reason="bad_digest"`), and the fetched file's SHA-256
+   must match (`reason="wheel-hash-mismatch"`). Digests are part of the key
+   inputs (`wheel_digests`).
+4. Budgets are enforced: package count, download bytes (including during
+   fetch), unpacked wheel bytes (pre-checked from zip metadata and enforced
+   while extracting), and one total wall-clock deadline from
+   `Budgets.install_timeout` covering fetch, venv creation, pip probe, pip
+   install and unzip fallback (`BudgetExceeded`, `reason="timeout"`). The
+   unzip fallback also caps the total member count (`max_zip_members`
+   constructor keyword, default 20000; `BudgetExceeded`,
+   `reason="member-count"`) and each member's compression ratio
+   (`max_compression_ratio`, default 200; `DependencyError`,
+   `reason="compression-ratio"`).
+5. The venv is created directly at its final path `envs/<key>/venv` under the
+   per-key lock, after writing a `building` marker file in `envs/<key>/`, with
+   the stdlib `venv` module (with pip). Subprocesses run with `-I`, `cwd` set
+   to the build staging directory, and a minimal scrubbed environment that
+   omits `PYTHONPATH`, `PYTHONSTARTUP`, `PYTHONHOME`, `VIRTUAL_ENV` and
+   `PIP_*`. If `ensurepip` is unavailable (for example Debian system Python),
+   the error names the missing `python3-venv` package.
+6. A pip probe reports absent pip only for a known "no module named pip"
+   failure; any other probe failure raises `DependencyError`
+   (`reason="pip-probe-failed"`) instead of falling back silently. Wheels are
+   installed inside the venv with `pip --isolated install --no-index --no-deps
+   --only-binary=:all: --find-links <staging wheels>` and no cache. If pip is
+   absent, wheels are unpacked into the venv's site-packages: wheel `Tag`
+   metadata must match the running interpreter (`reason="incompatible-wheel"`),
+   `Root-Is-Purelib` selects purelib or platlib for top-level files while
+   `.data/purelib`/`.data/platlib` map to their own scheme roots, member names
+   are validated (relative, no `..`, absolute path, drive letter, backslash or
+   NUL; only the `purelib`/`platlib`/`scripts`/`data`/`headers` `.data`
+   schemes; no target named `pyvenv.cfg` or `bin/python*`/`Scripts/python*`),
+   symlink and special-file members are refused, every target must not already
+   exist or be a symlink (file/directory collisions raise `unsafe-wheel`),
+   parent directories are created without following symlinks, `realpath`
+   containment of the parent against the venv root is checked, and files are
+   opened `O_NOFOLLOW|O_CREAT|O_EXCL` on POSIX (`O_CREAT|O_EXCL` elsewhere).
+   The fallback rewrites `#!python` shebangs in `.data/scripts`, generates
+   `console_scripts` launchers only from dist-info directories extracted by
+   this install (refusing duplicate script names across wheels), and writes
+   `INSTALLER` (`codecell`) and `RECORD` with SHA-256 hashes. Package code is
+   never executed at install time; `.pth` files are executed by Python's
+   `site` module at interpreter startup (including `import` lines), so wheels
+   in this fallback are trusted like pip-installed wheels. (`zipfile`
+   truncates member names at NUL while reading; `_zip_member_parts` also
+   rejects NUL defensively.)
+7. A per-key lock file (`O_CREAT|O_EXCL`, created mode `0600`, carrying pid,
+   host, timestamp and token) makes provisioning exclusive. A held lock
+   refreshes its file mtime from a heartbeat thread during long builds; stale
+   locks (older than `lock_stale_seconds`, default 600 s, not fresh by mtime,
+   and not owned by a live pid on the same host) are broken with an atomic
+   rename. An empty/corrupt lock file falls back to mtime age; waiters use a
+   short bounded sleep and a timeout greater than the stale threshold.
+   Concurrent callers wait for the winner and reuse the finished entry. Locks
+   do not use `fcntl`; lock I/O errors raise `DependencyError`
+   (`reason="cache-lock-error"`).
+8. On success the `building` marker is removed and then the canonical manifest
+   is written with `write_entry_manifest` (publish); an entry without a valid
+   manifest is treated as a miss. Readers and sweep ignore entries
+   that contain a `building` marker; a leftover directory whose marker is
+   older than `lock_stale_seconds` is an orphan and is removed by sweep or the
+   next provisioning run. On any failure after the entry directory is created
+   (including `KeyboardInterrupt`) the whole entry directory is removed; no
+   partial entry is left. Removal failures raise `DependencyError`
+   (`reason="cache-remove-failed"`) and failed removals are never counted as
+   removed; `rmtree` uses `onexc` on Python 3.12+ and `onerror` before. Only
+   the temporary wheel download area stays under `<root>/tmp/build-<key>-*/`
+   and is always removed in a `finally` block.
+
+### TTL, size cap and sweep
+
+- Defaults: per-entry idle TTL 24 h, total-cache absolute TTL 7 days from
+  creation, size cap 2 GiB, sweep interval 1 h.
+- An entry survives only while **both** clocks hold:
+  `now - last_used <= entry_idle_ttl` and `now - created <= cache_ttl`.
+  Expired entries are removed; then remaining entries are evicted
+  oldest-first (by `last_used`) until the total size (entries, busy entries
+  and `<root>/tmp`) is under `cache_max_bytes`.
+- A busy entry (its lock file is held by an active run) is never deleted.
+- Entries containing a `building` marker are ignored by sweep and readers
+  until the marker is older than `lock_stale_seconds`; then they are treated
+  as orphans and removed.
+- `sweep(force=False)` is synchronous and runs at construction and before
+  provisioning, throttled by `<root>/last_sweep` to at most once per
+  `sweep_interval`; `force=True` bypasses the throttle for tests. A
+  future-dated `last_sweep` is treated as due. Sweep also collects orphan
+  `tmp/build-*` trees older than the stale threshold (under that key's lock
+  when the directory carries a key), stale `.sweep-*.tmp` files and stale
+  `locks/*.lock` files; the returned count includes entries and orphans
+  removed. Failure to write `last_sweep` emits `RuntimeWarning` and does not
+  fail the sweep. A failed removal raises `cache-remove-failed` and is not
+  counted. There is no background thread other than lock/lease heartbeats.
+  The clock is injectable (`time_fn`, default `time.time`).
+
+### Leases
+
+- The per-key lock is released before user code runs, so `lease_for(resolved)`
+  returns a `Lease` context manager object whose `interpreter` attribute is
+  the interpreter path. On entry it writes `<entry>/inuse/<pid>-<token>` and
+  starts a daemon heartbeat thread that touches the marker mtime every
+  `lease_heartbeat` seconds (constructor keyword, default 30). `__enter__`
+  returns the lease; `__exit__` and `release()` (idempotent) stop and join the
+  thread and remove the marker.
+- A marker is stale when it is older than `lease_stale_seconds` (constructor
+  keyword, default 180) and either its recorded pid is dead on the same host
+  or it has no verifiable live local pid (no heartbeat). Stale markers are
+  pruned. Leases are not recorded in `manifest.json`.
+- Sweep, the hit-path expiry rebuild and size-cap eviction never remove an
+  entry with a live lease. An expired but leased entry is reused as-is and
+  evicted only after the lease ends; a corrupt/missing entry that is leased
+  raises `DependencyError` (`reason="entry-leased"`) instead of being rebuilt.
+- `interpreter_for(resolved)` provisions or reuses an entry and takes no
+  lease; the entry can be evicted after it returns. Use `lease_for` while user
+  code needs the interpreter.
+
+### Platform verification status
+
+Linux is verified in development and CI. The code uses portable paths,
+`venv/Scripts/python.exe` on Windows vs `venv/bin/python` elsewhere, and
+lock files in place of `fcntl`; it makes no symlink assumptions beyond
+recording them in the manifest. macOS and Windows behaviour is written but
+**unverified** in this change; it is expected to be covered by
+`verify-published`. The resolver (#44), sealed config loading and integrity
+verification (#47), and the networked wheel source are wired in their own
+issues.
+
 
 ## 11. Dependency environments: configuration and integrity
 
@@ -720,7 +887,9 @@ Failures raise `IntegrityError` with `.reason` one of `missing`, `symlink`,
 
 The canonical manifest is `MANIFEST_NAME = "manifest.json"` in the cache entry
 directory. It is the single source of truth; the cache owner (#45/#51) calls
-these functions and does not write its own manifest:
+these functions and does not define its own manifest format (it stamps
+`created`/`last_used` from its injected clock after `write_entry_manifest`,
+keeping the canonical `files` list):
 
 ```json
 {"format": 1, "created": 1700000000.5, "last_used": 1700000000.5, "key": "<string>",
@@ -771,6 +940,12 @@ and `-B` so runs do not add bytecode.
 `.reason` is one of `missing`, `mismatch`, `unlisted`, `symlink`, `special`,
 `not_directory`, `bad_manifest`, `bad_path`, `unreadable`. An unlisted symlink
 and any retargeted, replaced or added symlink report `symlink`.
+
+The cache owner runs `verify_cache_entry` on unleased cache hits and after
+publishing; a mismatch discards the entry and rebuilds once, and a second
+failure raises `DependencyError` (`reason="integrity-failed"`). Active leases
+put transient `inuse/` markers inside the entry, so leased hits skip the
+set-equality check.
 
 Verification is point-in-time and detection only. A same-uid process can
 rewrite a cache entry between verification and use, or rewrite the manifest
@@ -881,3 +1056,71 @@ requested:
   pywin32>=300 -> (skipped: marker sys_platform == ?win32?)
 transitive: idna==3.7 (idna-3.7-py3-none-any.whl)
 ```
+
+## 13. Dependency manifests (#44)
+
+Dependency input is data, not instructions. `parse_manifest` accepts only
+PEP 508 requirements and two manifest shapes: `requirements.txt` text and
+`pyproject.toml` text (`[project].dependencies` plus one named
+`[project.optional-dependencies]` group). Everything that could change where
+code comes from or what runs at install time is refused with
+`ManifestRejected` and a `.package`/`.reason` pair:
+
+| Refused form | Reason code |
+|---|---|
+| direct URLs (`name @ https://...`, bare URLs) | `url` |
+| VCS (`git+`, `hg+`, `svn+`, `bzr+`) | `vcs` |
+| local paths, `file:`, editable installs | `path`, `editable` |
+| nested `-r`/`-c` files | `nested_file` |
+| index options (`-i`, `--index-url`, `--extra-index-url`, `-f`, `--find-links`, `--no-index`, `--trusted-host`) | `index_option` |
+| any other option (`--pre`, `-U`, stray `--hash`) | `option` |
+| malformed requirement, specifier, or `--hash` digest | `bad_requirement` |
+| invalid or unknown marker variable | `bad_marker` |
+| invalid or unsupported TOML | `bad_toml` |
+
+Markers are evaluated against the current interpreter; entries whose marker is
+false are dropped. Names and extras are normalised per PEP 503/PEP 685.
+`extra` comparisons in markers normalise both sides, including `in`/`not in`.
+Hashes are accepted only as trailing `--hash=sha256|sha384|sha512:...` options
+on a requirement and all three algorithms are enforced: index-advertised
+digests filter candidates, and when a pinned algorithm is not advertised the
+wheel is downloaded to hash and verify it. Manifest and metadata size caps,
+marker nesting depth, and TOML nesting depth are bounded; an oversized manifest
+is rejected with reason `too_large`.
+
+`resolve` is wheel-only and never installs or executes package code. It uses
+one index (`index_url`, PyPI by default; HTTPS for public hosts, plain HTTP only
+for localhost/127.0.0.1/::1; the index URL rejects userinfo, query, fragment,
+and private hosts). Every fetch URL — from JSON, HTML anchors, or a redirect —
+is validated before opening: HTTPS for public hosts, HTTP only for loopback,
+and no `file:`/`ftp:`/`data:`/private/loopback/link-local hosts; redirects
+follow the same policy, so a CDN redirect to another HTTPS host is allowed.
+It reads PEP 691 JSON or PEP 503 HTML with a linear bounded HTML parser (anchor
+and attribute caps, deadline checks), uses PEP 658 metadata when exposed and
+verifies the bytes against the advertised digest; a missing or mismatched
+digest falls back to downloading the wheel. Wheel downloads are clamped to
+`_MAX_WHEEL_BYTES`, metadata bytes count against `max_download_bytes`, and the
+install deadline is passed to HTTP reads and parsers. No sdist is fetched or
+built. Candidates are filtered by PEP 425 tags for the current
+interpreter/platform (CPython including free-threaded `cpXYt` ABI, PyPy ABI tags,
+manylinux down to the `manylinux_2_5` floor, musllinux only when the running
+interpreter uses musl, macOS 10.4 floor, Windows, pure `py3-none-any`), numeric
+PEP 427 build tags, and by `Requires-Python` (index field and metadata; an
+invalid specifier skips that candidate). Yanked files are ignored unless an
+exact pin selects them; prereleases are excluded unless a specifier mentions
+one or only prereleases remain. `Requires-Dist` is resolved transitively with
+extras and markers using bounded backtracking and conflict-driven candidate
+narrowing (fixed backtrack and step limits, scaled with `max_packages`);
+incompatible constraints raise `ResolutionError(reason="conflict")`, missing or
+incompatible wheels raise `ResolutionError(reason="no_wheel")`. `Budgets` caps
+package count, download bytes (including PEP 658 metadata), unpacked metadata
+bytes (`max_unpacked_bytes`), and total resolution time; overruns raise
+`BudgetExceeded`. `offline_wheelhouse` resolves only from regular local `*.whl`
+files (symlinks refused; files opened with `O_NOFOLLOW`, size and digest
+re-checked after reading, changes raise `ResolutionError(reason="bad_wheel")`)
+and performs no network access. Wheel METADATA extraction requires exactly one
+matching `*.dist-info/METADATA`, streams with a byte cap, and converts
+zip/zlib/runtime errors to `ResolutionError(reason="bad_wheel")`. The index
+layer is injectable (`Index` protocol with `list_files`/`fetch_metadata`/
+`fetch_wheel`; methods may accept an optional `deadline` keyword), so unit tests
+run with a fake index and no network.
