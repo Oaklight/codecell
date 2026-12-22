@@ -25,7 +25,7 @@ Stateless code execution for LLM agents, one fresh subprocess per call. Zero dep
 
 **Scope:** codecell is a small, stateless execution kernel: run one code string in a fresh subprocess, optionally expose callables as tools, and return structured output. It is not a sandbox. Read [THREAT_MODEL.md](https://github.com/Oaklight/codecell/blob/master/THREAT_MODEL.md) before executing code you would not run yourself.
 
-> **Security model:** codecell isolates crashes, not adversaries. A child process inherits your uid, filesystem, network, and environment; `PythonValidator` is an advisory AST check, not a boundary. Container-based isolation is targeted for 0.4.0, and only a container backend may be described as untrusted-code isolation.
+> **Security model:** codecell isolates crashes, not adversaries. A child process inherits your uid, filesystem, and network; by default its environment is limited to a small allow-list (see `env` below), and `env=dict(os.environ)` restores full inheritance. `PythonValidator` is an advisory AST check, not a boundary. Container-based isolation is targeted for 0.4.0, and only a container backend may be described as untrusted-code isolation.
 
 ## Quick start
 
@@ -133,13 +133,26 @@ actionable error.
 
 Execute code in a subprocess. The validator provides language identity and code validation.
 
-#### `runtime.execute(code, *, namespace=None, timeout=None) -> CodeResult`
+#### `runtime.execute(code, *, namespace=None, timeout=None, env=None, cwd=None, workspace=None, stdin=None) -> CodeResult`
+
+Both `SubprocessRuntime` and `IpcSubprocessRuntime` accept the context options below
+(`IpcSubprocessRuntime` also accepts `max_tool_calls` and `tool_timeout`).
 
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `code` | `str` | Source code to execute |
 | `namespace` | `dict[str, Callable] \| None` | Not supported here: a non-empty value raises `NotImplementedError`; use `IpcSubprocessRuntime` to inject callables |
 | `timeout` | `float \| None` | Max seconds before kill; `0` expires immediately, `None` is unbounded |
+| `env` | `Mapping[str, str] \| None` | Child environment. `None` (default) copies only an allow-list from the caller: POSIX `PATH`, `HOME`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TMPDIR`, `USER`, `LOGNAME`; Windows (case-insensitive) `Path`, `SYSTEMROOT`, `WINDIR`, `COMSPEC`, `PATHEXT`, `USERPROFILE`, `TEMP`, `TMP`, `SYSTEMDRIVE`. An explicit mapping replaces the default (no merge); `{}` is empty. Tokens and credentials are not forwarded by default; `env=dict(os.environ)` restores the old full inheritance |
+| `cwd` | `str \| os.PathLike[str] \| None` | Child working directory; `None` inherits the caller's directory. Relative paths resolve against the caller's cwd at call time; a missing or non-directory path raises `ValueError` before spawning. Cannot be combined with `workspace` |
+| `workspace` | `str \| os.PathLike[str] \| None` | Explicit directory for file work: created (including parents) when missing, used as the child's working directory, and its contents persist after the call. Cannot be combined with `cwd` |
+| `stdin` | `str \| bytes \| None` | Data fed to the child's stdin before EOF. `str` is encoded as UTF-8, `bytes` pass verbatim; `None` points stdin at `os.devnull` (immediate EOF). Capped at `MAX_INPUT_BYTES` (1 MiB). Ignored, early-exiting, or blocked stdin never raises or hangs `execute()`; the writer is bounded by `timeout` |
+
+For `IpcSubprocessRuntime`, `env`, `cwd`, and `workspace` apply to the executor process that
+runs user code. User `stdin` is delivered on a path separate from the host protocol channel:
+it is carried as a bounded base64 field in the internal init frame and installed as the
+executor's fd 0 through a temporary file, so user code cannot read or forge protocol frames
+through stdin.
 
 ### `CodeResult`
 

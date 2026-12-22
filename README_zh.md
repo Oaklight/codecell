@@ -25,7 +25,7 @@
 
 **范围：** codecell 是一个小型的无状态执行内核：在全新的子进程里运行一段代码，可选地把可调用对象暴露为工具，并返回结构化输出。它**不是沙箱**。执行你自己都不会直接运行的代码之前，请先阅读 [THREAT_MODEL.md](https://github.com/Oaklight/codecell/blob/master/THREAT_MODEL.md)。
 
-> **安全模型：** codecell 隔离的是崩溃，不是攻击者。子进程继承你的 uid、文件系统、网络和环境变量；`PythonValidator` 只是提示性的 AST 检查，不是边界。基于容器的隔离计划在 0.4.0 提供，只有容器后端才可以被描述为不可信代码的隔离。
+> **安全模型：** codecell 隔离的是崩溃，不是攻击者。子进程继承你的 uid、文件系统和网络；默认情况下它的环境变量只包含一个很小的白名单（见下文 `env`），传入 `env=dict(os.environ)` 可恢复完整继承。`PythonValidator` 只是提示性的 AST 检查，不是边界。基于容器的隔离计划在 0.4.0 提供，只有容器后端才可以被描述为不可信代码的隔离。
 
 ## 快速开始
 
@@ -126,13 +126,21 @@ result = runtime.execute(
 
 在子进程中执行代码。校验器提供语言标识和代码校验。
 
-#### `runtime.execute(code, *, namespace=None, timeout=None) -> CodeResult`
+#### `runtime.execute(code, *, namespace=None, timeout=None, env=None, cwd=None, workspace=None, stdin=None) -> CodeResult`
+
+`SubprocessRuntime` 与 `IpcSubprocessRuntime` 都接受以下上下文参数（`IpcSubprocessRuntime` 还接受 `max_tool_calls` 和 `tool_timeout`）。
 
 | 参数 | 类型 | 说明 |
 |------|------|------|
 | `code` | `str` | 要执行的源代码 |
 | `namespace` | `dict[str, Callable] \| None` | 此处不支持：传入非空值会抛出 `NotImplementedError`；要注入可调用对象，请使用 `IpcSubprocessRuntime` |
 | `timeout` | `float \| None` | 终止前的最长秒数；`0` 立即到期，`None` 表示不限时 |
+| `env` | `Mapping[str, str] \| None` | 子进程环境变量。`None`（默认）只从调用方环境复制白名单：POSIX 为 `PATH`、`HOME`、`LANG`、`LC_ALL`、`LC_CTYPE`、`TMPDIR`、`USER`、`LOGNAME`；Windows（不区分大小写）为 `Path`、`SYSTEMROOT`、`WINDIR`、`COMSPEC`、`PATHEXT`、`USERPROFILE`、`TEMP`、`TMP`、`SYSTEMDRIVE`。显式映射会完全替换默认值（不合并）；`{}` 表示空环境。默认不会转发令牌和凭据；传入 `env=dict(os.environ)` 可恢复原有的完整继承 |
+| `cwd` | `str \| os.PathLike[str] \| None` | 子进程工作目录；`None` 继承调用方的目录。相对路径在调用时按调用方当前目录解析；路径不存在或不是目录会在启动前抛出 `ValueError`。不能与 `workspace` 同时使用 |
+| `workspace` | `str \| os.PathLike[str] \| None` | 显式的文件工作目录：不存在时自动创建（含父目录），作为子进程的工作目录，调用结束后内容保留。不能与 `cwd` 同时使用 |
+| `stdin` | `str \| bytes \| None` | 在 EOF 前写入子进程标准输入的数据。`str` 按 UTF-8 编码，`bytes` 原样写入；`None` 让标准输入指向 `os.devnull`（立即 EOF）。上限为 `MAX_INPUT_BYTES`（1 MiB）。被忽略、提前退出或被阻塞的标准输入都不会让 `execute()` 抛错或挂起；写入受 `timeout` 约束 |
+
+对 `IpcSubprocessRuntime`，`env`、`cwd`、`workspace` 作用于运行用户代码的 executor 进程。用户 `stdin` 走一条与宿主协议通道分离的路径：它作为有长度上限的 base64 字段随内部 init 帧传递，再通过临时文件安装为 executor 的 fd 0，因此用户代码无法通过标准输入读取或伪造协议帧。
 
 ### `CodeResult`
 
