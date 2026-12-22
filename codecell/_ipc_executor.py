@@ -33,6 +33,7 @@ from typing import Any
 
 from ._errors import ToolError
 from ._ipc_bootstrap import (
+    _MAX_INIT_LINE_CHARS,
     INTERNAL_PROTOCOL_VERSION,
     KIND_CALL,
     KIND_EOF,
@@ -40,6 +41,7 @@ from ._ipc_bootstrap import (
     KIND_INIT,
     KIND_RESULT,
     _exit_code,
+    _read_bounded_line,
     _reserve_protocol_channel,
     _set_non_dumpable,
     _StreamingStdout,
@@ -87,8 +89,15 @@ def _install_stdin(stdin_b64: str) -> str | None:
     return None
 
 
-def main() -> None:
-    """Executor entry point."""
+def main(restore_path: list[str] | None = None) -> None:
+    """Executor entry point.
+
+    Args:
+        restore_path: The ``sys.path`` the interpreter started with.  The
+            launcher filters cwd entries out of ``sys.path`` while the runtime
+            modules import; the original is put back right before user code
+            runs, so user code sees the normal ``python -c`` path.
+    """
     _set_non_dumpable()
     proto_in, proto_out = _reserve_protocol_channel()
 
@@ -109,7 +118,17 @@ def main() -> None:
             raise EOFError("Main process closed pipe")
         return resp
 
-    init_line = proto_in.readline()
+    init_line = _read_bounded_line(proto_in, _MAX_INIT_LINE_CHARS)
+    if init_line is None:
+        send_to_main(
+            {
+                "kind": KIND_FINAL,
+                "protocol": INTERNAL_PROTOCOL_VERSION,
+                "rc": 1,
+                "stderr": f"init frame exceeds the limit of {_MAX_INIT_LINE_CHARS} characters\n",
+            }
+        )
+        return
     if not init_line:
         sys.exit(1)
     init = loads(init_line)
@@ -223,6 +242,10 @@ def main() -> None:
     rc = 0
     stderr_text = ""
     try:
+        # Everything main() needs is imported by now; only user code runs
+        # with the interpreter's original path (cwd entries included).
+        if restore_path is not None:
+            sys.path[:] = restore_path
         exec(compile(code, "<code_execution>", "exec"), exec_globals)
     except BaseException as exc:  # noqa: BLE001 - terminal status is mandatory
         rc = _exit_code(exc)

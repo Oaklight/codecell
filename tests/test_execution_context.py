@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import signal
+import subprocess
 import sys
+import threading
+import time
 
 import pytest
 
@@ -43,9 +47,27 @@ def _child_env(runtime, **kwargs) -> dict[str, str]:
     # (PEP 538) when it starts, so the variable can appear without the
     # caller having passed it.  Drop that one value; anything else is real.
     coerced = child_env.get("LC_CTYPE") in ("C.UTF-8", "C.utf8", "UTF-8")
-    if coerced and "LC_CTYPE" not in (kwargs.get("env") or {}) and "LC_CTYPE" not in os.environ:
+    supplied = kwargs.get("env") or {}
+    if coerced and "LC_CTYPE" not in supplied and "LC_CTYPE" not in os.environ:
         child_env.pop("LC_CTYPE")
+    # macOS injects __CF_USER_TEXT_ENCODING and a framework-venv interpreter
+    # sets __PYVENV_LAUNCHER__; neither comes from the caller.
+    for injected in ("__CF_USER_TEXT_ENCODING", "__PYVENV_LAUNCHER__"):
+        if injected not in supplied and injected not in os.environ:
+            child_env.pop(injected, None)
     return child_env
+
+
+def _stdin_threads() -> list[threading.Thread]:
+    """Return live stdin writer threads, allowing a thread that just finished to exit."""
+    deadline = time.monotonic() + 2.0
+    while True:
+        alive = [
+            t for t in threading.enumerate() if t.name == "codecell-stdin-write" and t.is_alive()
+        ]
+        if not alive or time.monotonic() >= deadline:
+            return alive
+        time.sleep(0.02)
 
 
 class TestEnvironment:
@@ -79,6 +101,58 @@ class TestEnvironment:
         monkeypatch.setenv("CODECELL_SECRET", "s3cr3t")
         child_env = _child_env(runtime, env=dict(os.environ))
         assert child_env.get("CODECELL_SECRET") == "s3cr3t"
+
+    def test_default_drops_ambient_python_and_proxy_variables(self, runtime, monkeypatch):
+        for name in ("PYTHONPATH", "VIRTUAL_ENV", "HTTPS_PROXY", "TZ", "TERM", "SSL_CERT_FILE"):
+            monkeypatch.setenv(name, "ambient")
+        child_env = _child_env(runtime)
+        for name in ("PYTHONPATH", "VIRTUAL_ENV", "HTTPS_PROXY", "TZ", "TERM", "SSL_CERT_FILE"):
+            assert name not in child_env
+
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX PATH handling")
+    def test_missing_path_is_not_invented(self, runtime, monkeypatch):
+        monkeypatch.delenv("PATH", raising=False)
+        assert "PATH" not in runtime_module._default_env()
+        child_env = _child_env(runtime)
+        assert "PATH" not in child_env
+
+    @pytest.mark.parametrize(
+        ("env", "exc", "match"),
+        [
+            ({"": "x"}, ValueError, "empty"),
+            ({"A=B": "x"}, ValueError, "'='"),
+            ({"A\0B": "x"}, ValueError, "NUL"),
+            ({"A": "x\0y"}, ValueError, "NUL"),
+            ({"A": 1}, TypeError, "str"),
+            ({1: "x"}, TypeError, "str"),
+            (["A=1"], TypeError, "mapping"),
+        ],
+    )
+    def test_invalid_env_raises_before_any_side_effect(self, runtime, tmp_path, env, exc, match):
+        workspace = tmp_path / "never-created"
+        with pytest.raises(exc, match=match):
+            runtime.execute("print('never')", env=env, workspace=workspace)
+        assert not workspace.exists()
+
+
+class TestDefaultEnvSource:
+    def test_windows_allowlist_is_case_insensitive_and_keeps_spelling(self):
+        source = {
+            "PATH": "C:\\bin",
+            "systemroot": "C:\\Windows",
+            "Temp": "C:\\tmp",
+            "OPENAI_API_KEY": "secret",
+            "path": "duplicate",
+        }
+        selected = runtime_module._default_env(source, windows=True)
+        assert selected == {"PATH": "C:\\bin", "systemroot": "C:\\Windows", "Temp": "C:\\tmp"}
+
+    def test_windows_allowlist_without_path(self):
+        assert runtime_module._default_env({"TEMP": "t"}, windows=True) == {"TEMP": "t"}
+
+    def test_posix_allowlist_is_case_sensitive_and_partial(self):
+        source = {"HOME": "/h", "path": "/x", "LANG": "C", "PYTHONPATH": "/p"}
+        assert runtime_module._default_env(source, windows=False) == {"HOME": "/h", "LANG": "C"}
 
 
 class TestWorkingDirectory:
@@ -132,6 +206,27 @@ class TestWorkingDirectory:
         with pytest.raises(ValueError, match="workspace"):
             runtime.execute("print('never')", workspace=path)
 
+    @pytest.mark.skipif(os.name != "posix", reason="needs symlinks")
+    def test_dotdot_after_symlink_uses_physical_parent(self, runtime, tmp_path):
+        real = tmp_path / "real" / "deep"
+        real.mkdir(parents=True)
+        (tmp_path / "link").symlink_to(real, target_is_directory=True)
+        via_link = os.path.join(str(tmp_path), "link", "..")
+        result = runtime.execute("import os\nprint(os.getcwd())\n", cwd=via_link, timeout=15)
+        assert result.return_code == 0, result.stderr
+        assert _same_path(result.stdout.strip(), tmp_path / "real")
+        assert not _same_path(result.stdout.strip(), tmp_path)
+
+    def test_invalid_stdin_does_not_create_workspace(self, runtime, tmp_path):
+        workspace = tmp_path / "never-created"
+        with pytest.raises(ValueError, match="stdin"):
+            runtime.execute(
+                "print('never')", workspace=workspace, stdin=b"x" * (MAX_INPUT_BYTES + 1)
+            )
+        with pytest.raises(TypeError, match="stdin"):
+            runtime.execute("print('never')", workspace=workspace, stdin=123)
+        assert not workspace.exists()
+
 
 class TestStdin:
     def test_str_round_trips_as_utf8(self, runtime):
@@ -152,20 +247,64 @@ class TestStdin:
         assert result.return_code == 0, result.stderr
         assert result.stdout.strip() == "True True"
 
+    def test_bytearray_and_memoryview_are_accepted(self, runtime):
+        data = bytearray(b"ab\x00cd")
+        result = runtime.execute(READ_STDIN_HEX, stdin=data, timeout=15)
+        assert result.return_code == 0, result.stderr
+        assert result.stdout.strip() == bytes(data).hex()
+        view = memoryview(b"view")
+        result = runtime.execute(READ_STDIN_HEX, stdin=view, timeout=15)
+        assert result.return_code == 0, result.stderr
+        assert result.stdout.strip() == b"view".hex()
+
     def test_ignored_stdin_and_early_exit_do_not_hang(self, runtime):
+        started = time.monotonic()
         result = runtime.execute("print('ignored')", stdin=b"x" * MAX_INPUT_BYTES, timeout=10)
+        elapsed = time.monotonic() - started
         assert result.return_code == 0, result.stderr
         assert result.timed_out is False
         assert result.stdout.strip() == "ignored"
+        assert elapsed < 10
+        assert _stdin_threads() == []
 
     def test_blocked_stdin_is_bounded_by_timeout(self, runtime):
+        started = time.monotonic()
+        result = runtime.execute(
+            "import time\ntime.sleep(30)\n",
+            stdin=b"z" * MAX_INPUT_BYTES,
+            timeout=0.5,
+        )
+        elapsed = time.monotonic() - started
+        assert result.timed_out is True
+        assert result.return_code == -1
+        assert elapsed < 10
+        assert _stdin_threads() == []
+
+    def test_blocking_pipe_writer_is_unblocked_without_set_blocking(self, monkeypatch):
+        def no_set_blocking(fd, blocking):
+            raise OSError("set_blocking unavailable")
+
+        monkeypatch.setattr(os, "set_blocking", no_set_blocking)
+        runtime = SubprocessRuntime(NullValidator("python"))
+        started = time.monotonic()
         result = runtime.execute(
             "import time\ntime.sleep(30)\n",
             stdin=b"z" * MAX_INPUT_BYTES,
             timeout=0.5,
         )
         assert result.timed_out is True
-        assert result.return_code == -1
+        assert time.monotonic() - started < 10
+        assert _stdin_threads() == []
+
+    @pytest.mark.skipif(not hasattr(signal, "SIGPIPE"), reason="POSIX SIGPIPE")
+    def test_early_exit_does_not_kill_host_with_default_sigpipe(self, runtime):
+        previous = signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+        try:
+            for _ in range(3):
+                result = runtime.execute("pass", stdin=b"x" * MAX_INPUT_BYTES, timeout=15)
+                assert result.return_code == 0, result.stderr
+        finally:
+            signal.signal(signal.SIGPIPE, previous)
 
     def test_stdin_over_limit_raises_before_spawn(self, runtime):
         with pytest.raises(ValueError, match="stdin"):
@@ -245,6 +384,84 @@ class TestIpcExecutionContext:
         assert result.return_code == 0, result.stderr
         assert result.stdout.strip() == "ok"
 
+    def test_workspace_shadowing_launcher_imports_is_harmless(self, tmp_path):
+        workspace = tmp_path / "shadow-std"
+        workspace.mkdir()
+        for name in ("ctypes", "resource", "msvcrt", "tempfile"):
+            (workspace / f"{name}.py").write_text(
+                f"raise RuntimeError('shadow {name}')\n", encoding="utf-8"
+            )
+        runtime = IpcSubprocessRuntime(NullValidator("python"))
+        result = runtime.execute("print('ok')", workspace=workspace, stdin="x", timeout=15)
+        assert result.return_code == 0, result.stderr
+        assert result.stdout.strip() == "ok"
+
+    def test_user_code_sees_the_original_sys_path(self, tmp_path):
+        workspace = tmp_path / "paths"
+        workspace.mkdir()
+        probe = "import json, sys\nprint(json.dumps(sys.path))\n"
+        env = runtime_module._default_env()
+        plain = subprocess.run(
+            [sys.executable, "-c", probe],
+            cwd=workspace,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        )
+        runtime = IpcSubprocessRuntime(NullValidator("python"))
+        result = runtime.execute(probe, workspace=workspace, timeout=15)
+        assert result.return_code == 0, result.stderr
+        assert json.loads(result.stdout) == json.loads(plain.stdout)
+
+    def test_malformed_env_in_init_frame_fails_the_init(self):
+        from codecell._runtime import _bootstrap_command
+
+        init = {
+            "type": "init",
+            "protocol": 1,
+            "tools": {},
+            "code": "print('never')",
+            "env": {"A=B": "x"},
+        }
+        proc = subprocess.run(
+            _bootstrap_command(),
+            input=json.dumps(init) + "\n",
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        done = json.loads(proc.stdout.strip().splitlines()[-1])
+        assert done["type"] == "done"
+        assert done["rc"] == 1
+        assert "env" in done["stderr"]
+
+    def test_oversize_init_frame_is_refused_cleanly(self):
+        from codecell._ipc_bootstrap import _MAX_INIT_LINE_CHARS
+        from codecell._runtime import _bootstrap_command
+
+        line = json.dumps(
+            {
+                "type": "init",
+                "protocol": 1,
+                "tools": {},
+                "code": "x" * (_MAX_INIT_LINE_CHARS + 16),
+            }
+        )
+        proc = subprocess.run(
+            _bootstrap_command(),
+            input=line + "\n",
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        done = json.loads(proc.stdout.strip().splitlines()[-1])
+        assert done["rc"] == 1
+        assert "init frame exceeds" in done["stderr"]
+
 
 @pytest.mark.skipif(
     not (sys.platform.startswith("linux") and hasattr(os, "posix_spawn")),
@@ -273,9 +490,7 @@ class TestPosixSpawnFastPath:
         assert result.stdout.strip() == "bar fast"
         assert calls == [({"env": {"FOO": "bar"}, "cwd": None, "stdin_data": b"fast"}, True)]
 
-    def test_cwd_falls_back_to_popen_without_chdir_action(self, monkeypatch, tmp_path):
-        if hasattr(os, "POSIX_SPAWN_CHDIR"):
-            pytest.skip("platform exposes POSIX_SPAWN_CHDIR")
+    def test_cwd_always_falls_back_to_popen(self, monkeypatch, tmp_path):
         original = runtime_module._posix_spawn_session
         used: list[bool] = []
 
@@ -313,15 +528,3 @@ class TestPosixSpawnFastPath:
         assert data["env"] == "bar"
         assert _same_path(data["cwd"], workspace)
         assert data["stdin"] == "fallback"
-
-    def test_legacy_one_argument_fallback_hook_still_works(self, monkeypatch):
-        monkeypatch.setattr(runtime_module, "_posix_spawn_session", lambda argv: None)
-        runtime = SubprocessRuntime(NullValidator("python"))
-        result = runtime.execute(
-            "import os, sys\nprint(os.environ.get('FOO'), sys.stdin.buffer.read().decode())\n",
-            env={"FOO": "bar"},
-            stdin="legacy",
-            timeout=15,
-        )
-        assert result.return_code == 0, result.stderr
-        assert result.stdout.strip() == "bar legacy"

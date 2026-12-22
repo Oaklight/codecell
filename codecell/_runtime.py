@@ -11,7 +11,6 @@ import base64
 import contextlib
 import contextvars
 import errno
-import inspect
 import json
 import os
 import queue
@@ -26,7 +25,13 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
-from ._ipc_bootstrap import _get_dumpable, _set_dumpable
+from ._ipc_bootstrap import (
+    _block_sigpipe_in_thread,
+    _get_dumpable,
+    _launcher_command,
+    _set_dumpable,
+    _validate_env,
+)
 from ._types import CodeResult
 from ._wire import (
     MAX_TOOL_VALUE_BYTES,
@@ -71,15 +76,19 @@ _WINDOWS_ENV_ALLOWLIST = (
 )
 
 
-def _default_env(source: Mapping[str, str] | None = None) -> dict[str, str]:
+def _default_env(
+    source: Mapping[str, str] | None = None, *, windows: bool | None = None
+) -> dict[str, str]:
     """Copy the platform's safe allow-list from *source* (default ``os.environ``).
 
     Only keys present in *source* are included.  On Windows names match
     case-insensitively; the caller's spelling is kept.  No other variable
-    (tokens, credentials, proxies) reaches the child.
+    (tokens, credentials, proxies) reaches the child.  *windows* selects the
+    platform rules (default: the running platform); tests pass it to cover
+    the Windows list on any host.
     """
     environ = os.environ if source is None else source
-    if os.name == "nt":
+    if os.name == "nt" if windows is None else windows:
         wanted = {name.casefold() for name in _WINDOWS_ENV_ALLOWLIST}
         selected: dict[str, str] = {}
         seen: set[str] = set()
@@ -96,66 +105,110 @@ def _resolve_env(env: Mapping[str, str] | None) -> dict[str, str]:
     """Resolve the child environment: default allow-list or an explicit copy."""
     if env is None:
         return _default_env()
-    if not isinstance(env, Mapping):
-        raise TypeError("env must be a mapping of str to str or None")
-    resolved: dict[str, str] = {}
-    for key, value in env.items():
-        if not isinstance(key, str) or not isinstance(value, str):
-            raise TypeError("env keys and values must be str")
-        resolved[key] = value
-    return resolved
+    return _validate_env(env)
+
+
+def _physical_path(raw: str | os.PathLike[str], label: str) -> str:
+    """Return the absolute, symlink-resolved form of a path argument.
+
+    ``realpath`` resolves ``..`` after following symlinks, as the OS does
+    when the child ``chdir``s; lexical normalisation would not.
+    """
+    try:
+        text = os.fspath(raw)
+    except TypeError:
+        raise TypeError(f"{label} must be a path-like object or None") from None
+    return os.path.realpath(os.fsdecode(text))
 
 
 def _resolve_cwd(
     cwd: str | os.PathLike[str] | None,
     workspace: str | os.PathLike[str] | None,
-) -> str | None:
-    """Resolve ``cwd``/``workspace`` to an absolute child directory, or ``None``.
+) -> tuple[str | None, bool]:
+    """Validate ``cwd``/``workspace``; return the child directory and whether to create it.
 
     A relative path is resolved against the caller's current directory at
-    call time.  ``workspace`` is created (with parents) when missing.  A
+    call time.  This function has no side effects: a ``workspace`` that
+    does not exist yet is reported through the returned flag and created by
+    :func:`_create_workspace` once every other argument has been checked.  A
     missing or non-directory path raises :class:`ValueError` before spawn.
+
+    Returns:
+        ``(path, create)``; ``path`` is ``None`` when neither option is set.
     """
     if cwd is not None and workspace is not None:
         raise ValueError("cwd and workspace cannot both be set")
     if workspace is not None:
-        try:
-            raw = os.fspath(workspace)
-        except TypeError:
-            raise TypeError("workspace must be a path-like object or None") from None
-        path = os.path.abspath(os.fsdecode(raw))
-        try:
-            os.makedirs(path, exist_ok=True)
-        except OSError as exc:
-            raise ValueError(f"workspace {path!r} could not be created: {exc}") from exc
-        if not os.path.isdir(path):
+        path = _physical_path(workspace, "workspace")
+        if os.path.isdir(path):
+            return path, False
+        if os.path.lexists(path):
             raise ValueError(f"workspace {path!r} is not a directory")
-        return path
+        return path, True
     if cwd is not None:
-        try:
-            raw = os.fspath(cwd)
-        except TypeError:
-            raise TypeError("cwd must be a path-like object or None") from None
-        path = os.path.abspath(os.fsdecode(raw))
+        path = _physical_path(cwd, "cwd")
         if not os.path.isdir(path):
             raise ValueError(f"cwd {path!r} is not an existing directory")
-        return path
-    return None
+        return path, False
+    return None, False
 
 
-def _encode_stdin(stdin: str | bytes | None) -> bytes | None:
-    """Encode user stdin to bytes (UTF-8 for ``str``), enforcing the cap."""
+def _create_workspace(path: str) -> None:
+    """Create the workspace directory (with parents) validated by :func:`_resolve_cwd`."""
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError as exc:
+        raise ValueError(f"workspace {path!r} could not be created: {exc}") from exc
+    if not os.path.isdir(path):
+        raise ValueError(f"workspace {path!r} is not a directory")
+
+
+def _encode_stdin(stdin: str | bytes | bytearray | memoryview | None) -> bytes | None:
+    """Encode user stdin to bytes (UTF-8 for ``str``), enforcing the cap.
+
+    ``bytearray`` and ``memoryview`` are copied to ``bytes`` (after the size
+    check), so a caller that mutates its buffer later cannot change what the
+    child reads.
+    """
     if stdin is None:
         return None
     if isinstance(stdin, str):
         data = stdin.encode("utf-8")
     elif isinstance(stdin, bytes):
         data = stdin
+    elif isinstance(stdin, (bytearray, memoryview)):
+        size = memoryview(stdin).nbytes
+        if size > MAX_INPUT_BYTES:
+            raise ValueError(f"stdin is {size} bytes, limit is {MAX_INPUT_BYTES} bytes")
+        data = bytes(stdin)
     else:
-        raise TypeError("stdin must be str, bytes, or None")
+        raise TypeError("stdin must be str, bytes, bytearray, memoryview, or None")
     if len(data) > MAX_INPUT_BYTES:
         raise ValueError(f"stdin is {len(data)} bytes, limit is {MAX_INPUT_BYTES} bytes")
     return data
+
+
+def _prepare_context(
+    env: Mapping[str, str] | None,
+    cwd: str | os.PathLike[str] | None,
+    workspace: str | os.PathLike[str] | None,
+    stdin: str | bytes | bytearray | memoryview | None,
+) -> tuple[dict[str, str], str | None, bytes | None]:
+    """Validate every execution-context option, then create the workspace.
+
+    All checks run first and have no side effects, so a rejected call leaves
+    nothing behind; the workspace directory is created last.
+
+    Returns:
+        ``(child_env, child_cwd, stdin_bytes)``.
+    """
+    child_env = _resolve_env(env)
+    child_cwd, create = _resolve_cwd(cwd, workspace)
+    stdin_bytes = _encode_stdin(stdin)
+    if create:
+        assert child_cwd is not None
+        _create_workspace(child_cwd)
+    return child_env, child_cwd, stdin_bytes
 
 
 def truncate(text: str, max_bytes: int = MAX_OUTPUT_BYTES) -> str:
@@ -304,23 +357,11 @@ def _bootstrap_command() -> list[str]:
     ``python -m codecell._ipc_bootstrap`` resolves ``codecell`` from the
     child's cwd and ``PYTHONPATH``, which can point at a different
     checkout than the one the parent imported.  Pinning the parent's
-    package root keeps both sides on the same protocol and codec; cwd
-    entries are removed only while runtime modules import, so a cwd
-    containing a shadowing module cannot break the supervisor.
+    package root keeps both sides on the same protocol and codec, and the
+    shared launcher keeps cwd entries off ``sys.path`` for the supervisor's
+    whole life (it runs no user code).
     """
-    package_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    code = (
-        "import os, sys; "
-        "_path = list(sys.path); "
-        "_cwd = os.path.normcase(os.path.abspath(os.getcwd())); "
-        "sys.path[:] = [p for p in sys.path if p not in ('', '.') and "
-        "os.path.normcase(os.path.abspath(p)) != _cwd]; "
-        f"sys.path.insert(0, {package_root!r}); "
-        "from codecell._ipc_bootstrap import main; "
-        "sys.path[:] = _path; "
-        "main()"
-    )
-    return [sys.executable, "-c", code]
+    return _launcher_command("_ipc_bootstrap", forward_path=False)
 
 
 def _pin_pidfd(pid: int) -> int | None:
@@ -440,7 +481,8 @@ class _PipeDrain:
         self._stop.set()
 
     def join(self, timeout: float) -> None:
-        self._thread.join(timeout)
+        if self._thread.ident is not None:  # never started: nothing to join
+            self._thread.join(timeout)
 
     def close(self) -> None:
         """Close the underlying pipe or stream after the reader has exited."""
@@ -516,61 +558,95 @@ class _StdinWriter:
     """Feed *data* to a child's stdin descriptor and close it.
 
     The descriptor is made non-blocking when the platform allows it, and the
-    write loop checks :meth:`stop_and_join`'s event between chunks, so a
-    child that ignores stdin, exits early, or an escaped descendant holding
-    the read end cannot pin a writer thread past ``execute()``.  Write
-    errors are swallowed: user stdin is data, never a runtime failure.
+    write loop checks the stop event between small chunks, so a child that
+    ignores stdin, exits early, or an escaped descendant holding the read end
+    cannot pin a writer thread past ``execute()``.  Write errors (including
+    ``EPIPE``) end the writer quietly: user stdin is data, never a runtime
+    failure.  ``SIGPIPE`` is blocked in the writer thread, so a host that
+    reset it to ``SIG_DFL`` is not killed by a child that exited early.
+
+    Where ``os.set_blocking`` does not work on pipes (Windows, some Python
+    builds) a write can block in the kernel and the stop event cannot be
+    seen.  On Windows :meth:`stop_and_join` then closes the write end from the
+    stopping thread once the join times out; closing the handle from another
+    thread makes the pending ``WriteFile`` fail, so the writer ends.  This is
+    best effort and untested on Windows: the thread is a daemon either way
+    and holds no other resource.
     """
 
     _POLL_SECONDS = 0.005
+    _CHUNK_BYTES = 16_384
 
     def __init__(self, fd: int, data: bytes, name: str = "codecell-stdin-write") -> None:
         self._fd = fd
         self._data = memoryview(data)
         self._stop = threading.Event()
         self._started = False
+        self._nonblocking = False
+        self._close_lock = threading.Lock()
         self._thread = threading.Thread(target=self._run, name=name, daemon=True)
 
     def start(self) -> None:
         try:
-            with contextlib.suppress(AttributeError, OSError, ValueError):
+            try:
                 os.set_blocking(self._fd, False)
+                self._nonblocking = True
+            except (AttributeError, OSError, ValueError):
+                self._nonblocking = False
             self._thread.start()
             self._started = True
         except BaseException:
-            with contextlib.suppress(OSError, ValueError):
-                os.close(self._fd)
-            self._fd = -1
+            self._close_fd()
             raise
 
     def stop_and_join(self, timeout: float | None = None) -> None:
-        """Ask the writer to stop and join it for at most *timeout* seconds."""
+        """Stop the writer and join it for at most *timeout* seconds.
+
+        On Windows, a writer still blocked in a write afterwards (no
+        non-blocking mode) has its handle closed from here so the write
+        errors out.  On POSIX the blocked write ends with ``EPIPE`` once the
+        child's group is gone, and closing a descriptor another thread is
+        using could hit a reused number, so nothing is closed.
+        """
         self._stop.set()
-        if self._started:
+        if not self._started:
+            return
+        self._thread.join(timeout)
+        if self._thread.is_alive() and not self._nonblocking and os.name == "nt":
+            self._close_fd()
             self._thread.join(timeout)
 
+    def _close_fd(self) -> None:
+        with self._close_lock:
+            fd, self._fd = self._fd, -1
+        if fd >= 0:
+            with contextlib.suppress(OSError, ValueError):
+                os.close(fd)
+
     def _run(self) -> None:
-        fd = self._fd
+        _block_sigpipe_in_thread()
         try:
             view = self._data
             offset = 0
             total = len(view)
             while offset < total and not self._stop.is_set():
+                fd = self._fd
+                if fd < 0:
+                    return
                 try:
-                    written = os.write(fd, view[offset : offset + 65_536])
+                    written = os.write(fd, view[offset : offset + self._CHUNK_BYTES])
                 except BlockingIOError:
                     self._stop.wait(self._POLL_SECONDS)
                     continue
                 except InterruptedError:
                     continue
-                except (OSError, ValueError):
-                    return
+                except (BrokenPipeError, OSError, ValueError):
+                    return  # EPIPE: the reader is gone, which is a normal early exit
                 if written <= 0:
                     return
                 offset += written
         finally:
-            with contextlib.suppress(OSError, ValueError):
-                os.close(fd)
+            self._close_fd()
 
 
 class _PosixSpawnedProcess:
@@ -599,7 +675,9 @@ class _PosixSpawnedProcess:
         self._waiter: threading.Thread | None = None
 
     def start_waiter(self) -> None:
-        """Start reaping the child; call after the pidfd pin is opened."""
+        """Start reaping the child (once); call after the pidfd pin is opened."""
+        if self._waiter is not None:
+            return
         self._waiter = threading.Thread(target=self._wait, name="codecell-wait", daemon=True)
         self._waiter.start()
 
@@ -641,9 +719,10 @@ def _posix_spawn_session(
     """Start *argv* in a new session with env/cwd/stdin via posix_spawn.
 
     Returns ``None`` when the fast path is unavailable or cannot honour the
-    requested options (a ``cwd`` without ``POSIX_SPAWN_CHDIR``), so the
-    caller falls back to ``subprocess.Popen``.  ``setsid=True`` gives the
-    same process group layout as ``Popen(start_new_session=True)``.
+    requested options, so the caller falls back to ``subprocess.Popen``.
+    A *cwd* always takes the fallback: ``os.posix_spawn`` has no portable
+    way to change directory.  ``setsid=True`` gives the same process group
+    layout as ``Popen(start_new_session=True)``.
 
     ``stdin_data=None`` redirects fd 0 to ``os.devnull``; bytes are fed
     through a pipe whose write end is returned as ``stdin_fd``.
@@ -654,9 +733,8 @@ def _posix_spawn_session(
         and os.path.dirname(argv[0])
     ):
         return None
-    if cwd is not None and not hasattr(os, "POSIX_SPAWN_CHDIR"):
+    if cwd is not None:
         return None
-    chdir_action = getattr(os, "POSIX_SPAWN_CHDIR", None)
     child_env = dict(os.environ) if env is None else dict(env)
     out_r, out_w = os.pipe()
     err_r, err_w = os.pipe()
@@ -674,8 +752,6 @@ def _posix_spawn_session(
             (os.POSIX_SPAWN_CLOSE, out_r),
             (os.POSIX_SPAWN_CLOSE, err_r),
         ]
-        if cwd is not None:
-            actions.append((chdir_action, cwd))
         actions.extend(
             [
                 (os.POSIX_SPAWN_DUP2, out_w, 1),
@@ -719,37 +795,6 @@ def _posix_spawn_session(
     for fd in (out_w, err_w, stdin_r, devnull):
         _close_fd(fd)
     return _PosixSpawnedProcess(argv, pid, out_r, err_r, stdin_w)
-
-
-_POSIX_SPAWN_SESSION_IMPL = _posix_spawn_session
-
-
-def _call_posix_spawn(
-    argv: list[str],
-    *,
-    env: Mapping[str, str],
-    cwd: str | None,
-    stdin_data: bytes | None,
-) -> _PosixSpawnedProcess | None:
-    """Call the fast-path helper, tolerating a legacy one-argument hook.
-
-    Test and caller code may replace ``_posix_spawn_session`` with a
-    callable such as ``lambda argv: None`` to force the Popen fallback.
-    """
-    fn = _posix_spawn_session
-    if fn is _POSIX_SPAWN_SESSION_IMPL:
-        return fn(argv, env=env, cwd=cwd, stdin_data=stdin_data)
-    try:
-        parameters = inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        accepts_options = False
-    else:
-        accepts_options = "env" in parameters or any(
-            parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
-        )
-    if accepts_options:
-        return fn(argv, env=env, cwd=cwd, stdin_data=stdin_data)
-    return fn(argv)
 
 
 class Validator(ABC):
@@ -853,6 +898,9 @@ class BaseRuntime(ABC):
             env: Child environment mapping.  ``None`` copies only the
                 platform's safe allow-list from the caller's environment;
                 a mapping replaces that default entirely (``{}`` is empty).
+                Names must be non-empty ``str`` without ``=`` or NUL, values
+                ``str`` without NUL, else :class:`ValueError`/:class:`TypeError`
+                is raised before anything starts.
                 Pass ``dict(os.environ)`` to restore full inheritance.
             cwd: Working directory for the child.  ``None`` inherits the
                 caller's directory; relative paths resolve against the
@@ -863,7 +911,8 @@ class BaseRuntime(ABC):
                 contents persist after the call.  Cannot be combined with
                 ``cwd``.
             stdin: Data fed to the child's standard input before EOF.
-                ``str`` is encoded as UTF-8, ``bytes`` pass verbatim;
+                ``str`` is encoded as UTF-8, ``bytes`` pass verbatim
+                (``bytearray`` and ``memoryview`` are copied to ``bytes``);
                 ``None`` points stdin at ``os.devnull`` (immediate EOF).
                 Size is capped at :data:`MAX_INPUT_BYTES`.
 
@@ -946,19 +995,15 @@ class SubprocessRuntime(BaseRuntime):
                 "IpcSubprocessRuntime for namespace injection."
             )
 
-        resolved_env = _resolve_env(env)
-        child_cwd = _resolve_cwd(cwd, workspace)
-        stdin_bytes = _encode_stdin(stdin)
+        resolved_env, child_cwd, stdin_bytes = _prepare_context(env, cwd, workspace, stdin)
 
         argv = [*self._validator.interpreter, code]
-        spawned = _call_posix_spawn(argv, env=resolved_env, cwd=child_cwd, stdin_data=stdin_bytes)
+        spawned = _posix_spawn_session(
+            argv, env=resolved_env, cwd=child_cwd, stdin_data=stdin_bytes
+        )
         popen: subprocess.Popen[Any] | None = None
-        stdin_fd: int | None = None
         if spawned is not None:
             proc: Any = spawned
-            stdout_fd = spawned.stdout_fd
-            stderr_fd = spawned.stderr_fd
-            stdin_fd = spawned.stdin_fd
         else:
             popen = subprocess.Popen(
                 argv,
@@ -970,27 +1015,46 @@ class SubprocessRuntime(BaseRuntime):
                 **_spawn_kwargs(),
             )
             proc = popen
-            assert popen.stdout is not None and popen.stderr is not None
-            stdout_fd = popen.stdout.fileno()
-            stderr_fd = popen.stderr.fileno()
-            if stdin_bytes is not None:
-                assert popen.stdin is not None
-                stdin_fd = os.dup(popen.stdin.fileno())
-                popen.stdin.close()
 
-        out = _PipeDrain(stdout_fd, name="codecell-stdout-drain")
-        err = _PipeDrain(stderr_fd, name="codecell-stderr-drain")
-        out.start()
-        err.start()
-        pidfd = _pin_pidfd(proc.pid)
-        if isinstance(proc, _PosixSpawnedProcess):
-            proc.start_waiter()
+        # The child exists from here on: any failure below must still kill
+        # its group and close every descriptor, so all setup is inside the try.
+        stdout_fd: int | None = None
+        stderr_fd: int | None = None
+        stdin_fd: int | None = None
+        out: _PipeDrain | None = None
+        err: _PipeDrain | None = None
         writer: _StdinWriter | None = None
+        pidfd: int | None = None
         timed_out = False
         try:
+            if spawned is not None:
+                stdout_fd = spawned.stdout_fd
+                stderr_fd = spawned.stderr_fd
+                stdin_fd = spawned.stdin_fd
+            else:
+                assert popen is not None
+                assert popen.stdout is not None and popen.stderr is not None
+                if stdin_bytes is not None:
+                    assert popen.stdin is not None
+                    stdin_fd = os.dup(popen.stdin.fileno())
+                    popen.stdin.close()
+            pidfd = _pin_pidfd(proc.pid)
+            if isinstance(proc, _PosixSpawnedProcess):
+                proc.start_waiter()
+            if popen is not None:
+                # Stream sources: the drain closes each stream exactly once.
+                out = _PipeDrain(popen.stdout, name="codecell-stdout-drain")
+                err = _PipeDrain(popen.stderr, name="codecell-stderr-drain")
+            else:
+                assert stdout_fd is not None and stderr_fd is not None
+                out = _PipeDrain(stdout_fd, name="codecell-stdout-drain")
+                err = _PipeDrain(stderr_fd, name="codecell-stderr-drain")
+            out.start()
+            err.start()
             if stdin_bytes is not None:
                 assert stdin_fd is not None
                 writer = _StdinWriter(stdin_fd, stdin_bytes)
+                stdin_fd = None  # the writer owns it now, also if start() fails
                 writer.start()
             try:
                 proc.wait(timeout=timeout)
@@ -999,25 +1063,34 @@ class SubprocessRuntime(BaseRuntime):
         finally:
             try:
                 try:
+                    if isinstance(proc, _PosixSpawnedProcess):
+                        proc.start_waiter()  # no-op when already running
                     _terminate_group(proc)
                 finally:
                     if writer is not None:
                         writer.stop_and_join(_DRAIN_JOIN_SECONDS)
-                    for drain in (out, err):
+                    _close_fd(stdin_fd)  # never handed to a writer
+                    drains = [drain for drain in (out, err) if drain is not None]
+                    for drain in drains:
                         drain.join(_DRAIN_GRACE_SECONDS)
-                    for drain in (out, err):
+                    for drain in drains:
                         drain.stop()
-                    for drain in (out, err):
+                    for drain in drains:
                         drain.join(_DRAIN_JOIN_SECONDS)
                         drain.close()
+                    if out is None:
+                        _close_fd(stdout_fd)
+                    if err is None:
+                        _close_fd(stderr_fd)
                     if popen is not None:
-                        for stream in (popen.stdout, popen.stderr):
+                        for stream in (popen.stdin, popen.stdout, popen.stderr):
                             if stream is not None:
                                 with contextlib.suppress(Exception):
                                     stream.close()
             finally:
                 _close_fd(pidfd)
 
+        assert out is not None and err is not None
         stdout = out.text()
         stderr = err.text()
         return_code = -1 if timed_out else int(proc.returncode)
@@ -1116,6 +1189,7 @@ def _send_frame(
     outcome: list[BaseException | None] = []
 
     def run() -> None:
+        _block_sigpipe_in_thread()  # EPIPE, not a fatal signal, if the child is gone
         stdin = proc.stdin
         try:
             assert stdin is not None
@@ -1398,9 +1472,7 @@ class IpcSubprocessRuntime(BaseRuntime):
                 "Only Python runtimes support callable namespace."
             )
 
-        resolved_env = _resolve_env(env)
-        child_cwd = _resolve_cwd(cwd, workspace)
-        stdin_bytes = _encode_stdin(stdin)
+        resolved_env, child_cwd, stdin_bytes = _prepare_context(env, cwd, workspace, stdin)
         stdin_b64 = (
             base64.b64encode(stdin_bytes).decode("ascii") if stdin_bytes is not None else None
         )
@@ -1424,13 +1496,14 @@ class IpcSubprocessRuntime(BaseRuntime):
                 env=_default_env(),
                 **_spawn_kwargs(),
             )
-            pidfd = _pin_pidfd(proc.pid)
-            assert proc.stderr is not None
-            drain = _PipeDrain(proc.stderr)
-            drain.start()
-
+            pidfd: int | None = None
+            drain: _PipeDrain | None = None
             result: CodeResult | None = None
             try:
+                pidfd = _pin_pidfd(proc.pid)
+                assert proc.stderr is not None
+                drain = _PipeDrain(proc.stderr)
+                drain.start()
                 result = self._dispatch_loop(
                     proc,
                     code,
@@ -1465,14 +1538,16 @@ class IpcSubprocessRuntime(BaseRuntime):
                             # descendant can hold the pipe open, so the wait
                             # is bounded and the drain is stopped afterwards.
                             try:
-                                drain.join(_DRAIN_GRACE_SECONDS)
+                                if drain is not None:
+                                    drain.join(_DRAIN_GRACE_SECONDS)
                             finally:
-                                drain.stop()
-                                drain.join(_DRAIN_JOIN_SECONDS)
+                                if drain is not None:
+                                    drain.stop()
+                                    drain.join(_DRAIN_JOIN_SECONDS)
                         finally:
                             _close_fd(pidfd)
 
-            assert result is not None
+            assert result is not None and drain is not None
             drained, clipped = drain.snapshot()
             if not drained and not clipped:
                 return result

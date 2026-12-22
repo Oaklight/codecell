@@ -112,7 +112,7 @@ import sys
 import threading
 import time
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from ._wire import (
@@ -154,6 +154,14 @@ _MAX_HOST_LINE_CHARS = MAX_TOOL_VALUE_BYTES + 65_536
 #: frame is capped at ``MAX_TOOL_VALUE_BYTES``, a ``final`` stderr tail or an
 #: ``out`` chunk can grow under JSON escaping).
 _MAX_INTERNAL_LINE_CHARS = 2 * MAX_TOOL_VALUE_BYTES
+#: Characters of an ``init`` frame line that carry the code, the tool
+#: docstrings, and the environment (everything except ``stdin``).
+_INIT_OVERHEAD_CHARS = 16 * 1024 * 1024
+#: Longest ``init`` frame line (host -> supervisor, supervisor -> executor)
+#: that is buffered: the base64 expansion of ``MAX_INPUT_BYTES`` of user
+#: stdin plus :data:`_INIT_OVERHEAD_CHARS`.  A longer line is refused with an
+#: error instead of being read into memory.
+_MAX_INIT_LINE_CHARS = ((MAX_TOOL_VALUE_BYTES + 2) // 3) * 4 + _INIT_OVERHEAD_CHARS
 
 _PR_GET_DUMPABLE = 3
 _PR_SET_DUMPABLE = 4
@@ -174,6 +182,46 @@ _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
 _PROCESS_SET_QUOTA = 0x0100
 _PROCESS_TERMINATE = 0x0001
+
+
+def _validate_env(env: Mapping[Any, Any]) -> dict[str, str]:
+    """Return a checked copy of a child environment mapping.
+
+    Names must be non-empty ``str`` without ``=`` or NUL; values must be
+    ``str`` without NUL.  Anything else would be rejected (or silently
+    mangled) by the OS only after the process is half started.
+
+    Raises:
+        TypeError: If *env* is not a mapping or a name or value is not ``str``.
+        ValueError: If a name or value has an empty name, ``=``, or NUL.
+    """
+    if not isinstance(env, Mapping):
+        raise TypeError("env must be a mapping of str to str")
+    resolved: dict[str, str] = {}
+    for key, value in env.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise TypeError("env keys and values must be str")
+        if not key:
+            raise ValueError("env names must not be empty")
+        if "=" in key or "\0" in key:
+            raise ValueError(f"env name {key!r} must not contain '=' or NUL")
+        if "\0" in value:
+            raise ValueError(f"env value for {key!r} must not contain NUL")
+        resolved[key] = value
+    return resolved
+
+
+def _block_sigpipe_in_thread() -> None:
+    """Block ``SIGPIPE`` in the calling thread (POSIX).
+
+    A host that reset ``SIGPIPE`` to ``SIG_DFL`` would otherwise die when a
+    helper thread writes to a pipe whose reader has exited.  With the signal
+    blocked the write fails with ``EPIPE`` instead; the pending signal is
+    discarded when the thread ends.
+    """
+    if hasattr(signal, "pthread_sigmask") and hasattr(signal, "SIGPIPE"):
+        with contextlib.suppress(OSError, ValueError):
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGPIPE})
 
 
 def _fd_limit() -> int:
@@ -555,27 +603,46 @@ class _ExecutorWriteFailed(Exception):
         self.cause = cause
 
 
-def _executor_command() -> list[str]:
-    """Run the executor bootstrap from the supervisor's own package tree.
+def _launcher_command(module: str, *, forward_path: bool) -> list[str]:
+    """Build the ``python -c`` command that starts ``codecell.<module>.main``.
 
-    ``cwd`` may be a caller workspace that contains a module shadowing the
-    standard library or ``codecell``.  Cwd entries are removed from
-    ``sys.path`` only while the runtime modules import, then restored so
-    user code still sees the platform's normal ``python -c`` path.
+    The process may start in a directory that holds modules shadowing the
+    standard library or ``codecell`` (a caller workspace).  The launcher
+    therefore removes cwd entries (``''``, ``'.'``, the absolute cwd) from
+    ``sys.path``, imports the standard-library modules ``main`` needs
+    (``ctypes``, ``resource``, ``msvcrt``) and the runtime modules from the
+    caller's own package tree, and only then proceeds.  The original path is
+    passed to ``main`` when *forward_path* is set so the executor can restore
+    it right before user code runs; nothing is added to it, so the package
+    root is importable by user code only if it was on the path already.  The
+    supervisor runs no user code and keeps the filtered path.
     """
     package_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    code = (
-        "import os, sys; "
-        "_path = list(sys.path); "
-        "_cwd = os.path.normcase(os.path.abspath(os.getcwd())); "
-        "sys.path[:] = [p for p in sys.path if p not in ('', '.') and "
-        "os.path.normcase(os.path.abspath(p)) != _cwd]; "
-        f"sys.path.insert(0, {package_root!r}); "
-        "from codecell._ipc_executor import main; "
-        "sys.path[:] = _path; "
-        "main()"
-    )
-    return [sys.executable, "-c", code]
+    # tokenize/linecache: the executor formats tracebacks after the path is restored.
+    preimports = ["ctypes", "tokenize", "linecache"]
+    preimports += ["ctypes.wintypes", "msvcrt"] if os.name == "nt" else ["resource"]
+    lines = [
+        "import os, sys",
+        "_path = list(sys.path)",
+        "_cwd = os.path.normcase(os.path.abspath(os.getcwd()))",
+        "sys.path[:] = [p for p in _path if p not in ('', '.') and "
+        "os.path.normcase(os.path.abspath(p)) != _cwd]",
+        f"for _name in {tuple(preimports)!r}:",
+        "    try:",
+        "        __import__(_name)",
+        "    except Exception:",
+        "        pass",
+        f"sys.path.insert(0, {package_root!r})",
+        f"from codecell.{module} import main",
+        "import codecell._runtime",
+        "main(_path)" if forward_path else "main()",
+    ]
+    return [sys.executable, "-c", "\n".join(lines)]
+
+
+def _executor_command() -> list[str]:
+    """Run the executor bootstrap from the supervisor's own package tree."""
+    return _launcher_command("_ipc_executor", forward_path=True)
 
 
 def _json_line(msg: dict[str, Any], *, max_bytes: int | None = None) -> str:
@@ -963,37 +1030,42 @@ def main() -> None:
         except (OSError, ValueError) as exc:
             raise _HostGone from exc
 
-    init_line = proto_in.readline()
-    if not init_line:
-        sys.exit(1)
-    init = loads(init_line)
-    version = init.get("protocol")
-    if version != PROTOCOL_VERSION:
+    def fail_init(message: str) -> None:
         write_host_line(
             _json_line(
                 {
                     "type": "done",
                     "protocol": PROTOCOL_VERSION,
                     "stdout": "",
-                    "stderr": (
-                        f"Unsupported protocol version {version!r}; "
-                        f"codecell requires {PROTOCOL_VERSION}\n"
-                    ),
+                    "stderr": message,
                     "rc": 1,
                 }
             )
+        )
+
+    init_line = _read_bounded_line(proto_in, _MAX_INIT_LINE_CHARS)
+    if init_line is None:
+        fail_init(f"init frame exceeds the limit of {_MAX_INIT_LINE_CHARS} characters\n")
+        return
+    if not init_line:
+        sys.exit(1)
+    init = loads(init_line)
+    version = init.get("protocol")
+    if version != PROTOCOL_VERSION:
+        fail_init(
+            f"Unsupported protocol version {version!r}; codecell requires {PROTOCOL_VERSION}\n"
         )
         return
 
     raw_tools = init["tools"]
     code: str = init["code"]
-    raw_env = init.get("env")
-    if isinstance(raw_env, dict) and all(
-        isinstance(key, str) and isinstance(value, str) for key, value in raw_env.items()
-    ):
-        exec_env: dict[str, str] | None = raw_env
-    else:
-        exec_env = None
+    exec_env: dict[str, str] | None = None
+    if "env" in init:
+        try:
+            exec_env = _validate_env(init["env"])
+        except (TypeError, ValueError) as exc:
+            fail_init(f"Invalid env in init frame: {exc}\n")
+            return
     raw_cwd = init.get("cwd")
     exec_cwd: str | None = raw_cwd if isinstance(raw_cwd, str) else None
     raw_stdin = init.get("stdin")
@@ -1036,18 +1108,8 @@ def main() -> None:
                 close_fds=True,
                 **exec_popen_kwargs,
             )
-        except OSError as exc:
-            write_host_line(
-                _json_line(
-                    {
-                        "type": "done",
-                        "protocol": PROTOCOL_VERSION,
-                        "stdout": "",
-                        "stderr": f"Could not start executor: {type(exc).__name__}: {exc}\n",
-                        "rc": 1,
-                    }
-                )
-            )
+        except (OSError, ValueError) as exc:
+            fail_init(f"Could not start executor: {type(exc).__name__}: {exc}\n")
             return
         if job is not None and not job_covers_self and not _assign_pid_to_job(job, proc.pid):
             warnings.warn(

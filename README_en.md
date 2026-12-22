@@ -148,6 +148,14 @@ Both `SubprocessRuntime` and `IpcSubprocessRuntime` accept the context options b
 | `workspace` | `str \| os.PathLike[str] \| None` | Explicit directory for file work: created (including parents) when missing, used as the child's working directory, and its contents persist after the call. Cannot be combined with `cwd` |
 | `stdin` | `str \| bytes \| None` | Data fed to the child's stdin before EOF. `str` is encoded as UTF-8, `bytes` pass verbatim; `None` points stdin at `os.devnull` (immediate EOF). Capped at `MAX_INPUT_BYTES` (1 MiB). Ignored, early-exiting, or blocked stdin never raises or hangs `execute()`; the writer is bounded by `timeout` |
 
+> **Changed default environment.** The default `env` no longer carries `PYTHONPATH`,
+> `VIRTUAL_ENV`, `LD_LIBRARY_PATH`, `SSL_CERT_FILE`, proxy variables, `TZ`, or `TERM`. Pass
+> what the code needs, for example `env={"PATH": os.environ["PATH"], "HTTPS_PROXY": "..."}`
+> (an explicit mapping replaces the default, it is not merged), or `env=dict(os.environ)` for
+> full inheritance. Names must
+> be non-empty and free of `=` and NUL; values must not contain NUL (`ValueError` before
+> anything starts).
+
 For `IpcSubprocessRuntime`, `env`, `cwd`, and `workspace` apply to the executor process that
 runs user code. User `stdin` is delivered on a path separate from the host protocol channel:
 it is carried as a bounded base64 field in the internal init frame and installed as the

@@ -140,6 +140,8 @@ result = runtime.execute(
 | `workspace` | `str \| os.PathLike[str] \| None` | 显式的文件工作目录：不存在时自动创建（含父目录），作为子进程的工作目录，调用结束后内容保留。不能与 `cwd` 同时使用 |
 | `stdin` | `str \| bytes \| None` | 在 EOF 前写入子进程标准输入的数据。`str` 按 UTF-8 编码，`bytes` 原样写入；`None` 让标准输入指向 `os.devnull`（立即 EOF）。上限为 `MAX_INPUT_BYTES`（1 MiB）。被忽略、提前退出或被阻塞的标准输入都不会让 `execute()` 抛错或挂起；写入受 `timeout` 约束 |
 
+> **默认环境变量已变更。** 默认 `env` 不再包含 `PYTHONPATH`、`VIRTUAL_ENV`、`LD_LIBRARY_PATH`、`SSL_CERT_FILE`、代理变量、`TZ` 和 `TERM`。需要时请显式传入，例如 `env={"PATH": os.environ["PATH"], "HTTPS_PROXY": "..."}`（显式映射会整体替换默认值，不会合并），或用 `env=dict(os.environ)` 恢复完整继承。变量名不能为空，且不能含 `=` 或 NUL；值不能含 NUL（违反时在启动任何进程之前抛出 `ValueError`）。
+
 对 `IpcSubprocessRuntime`，`env`、`cwd`、`workspace` 作用于运行用户代码的 executor 进程。用户 `stdin` 走一条与宿主协议通道分离的路径：它作为有长度上限的 base64 字段随内部 init 帧传递，再通过临时文件安装为 executor 的 fd 0，因此用户代码无法通过标准输入读取或伪造协议帧。
 
 ### `CodeResult`
