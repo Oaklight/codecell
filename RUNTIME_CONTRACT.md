@@ -652,8 +652,12 @@ an entry. Manifest write/replace failures raise `DependencyError`
    (`fetch(wheel, dest_dir, *, timeout=None, max_bytes=None) -> local path`).
    The remaining run deadline and remaining download-byte budget are passed to
    each fetch; the default source copies from `config.wheelhouse` while
-   enforcing both, and the caller enforces them again after fetch. The
-   networked source belongs to the integration step. Every fetched wheel must
+   enforcing both, and the caller enforces them again after fetch. Online
+   with no configured wheelhouse, the default source is `NetworkWheelSource`
+   (wired in §14), which validates the wheel URL with the resolver's shared
+   fetch-URL policy, enforces the remaining deadline and byte budget while
+   reading, verifies the required SHA-256, and publishes the file atomically;
+   it is never selected in offline mode. Every fetched wheel must
    carry a valid 64-character lowercase hex `sha256`: an empty digest raises
    `DependencyError` (`reason="no_digest"`), any malformed value raises
    `DependencyError` (`reason="bad_digest"`), and the fetched file's SHA-256
@@ -786,10 +790,11 @@ issues.
 ## 11. Dependency environments: configuration and integrity
 
 Status: the configuration and integrity module `codecell._deps_integrity` is
-implemented for epic #43 / #47. **No call site exists yet**: nothing in codecell
-calls these functions today. Wiring them into provisioning (#45) and into the
-interpreter launch path is a later step, and until then none of the guarantees
-below apply to a running cell. Tests are CI-only and were not run locally.
+implemented for epic #43 / #47 and is wired into the runtime in §14. The
+configuration is sealed by `configure_dependencies`/`get_dependency_config`
+and `verify_codecell_files` runs before dependency provisioning; the other
+functions remain the underlying API called by `EnvironmentCache` and the
+manifest-index helpers. Tests are CI-only and were not run locally.
 
 ### 11.1 Sealed deployment configuration (`load_config`, `validate_config`)
 
@@ -1124,3 +1129,151 @@ zip/zlib/runtime errors to `ResolutionError(reason="bad_wheel")`. The index
 layer is injectable (`Index` protocol with `list_files`/`fetch_metadata`/
 `fetch_wheel`; methods may accept an optional `deadline` keyword), so unit tests
 run with a fake index and no network.
+
+## 14. Runtime integration: dependency environments in `execute()` (#43, #45, #46, #47)
+
+This section describes how the pieces in §10–§13 are wired into the public
+execution API. It is additive: `dependencies is None` (or `""`) keeps the
+existing host-interpreter path in §3 and §3.2 unchanged.
+
+### 14.1 Public entry points
+
+All execution runtimes (`BaseRuntime` contract, `SubprocessRuntime`,
+`IpcSubprocessRuntime`) accept the keyword-only arguments:
+
+- `dependencies: str | None = None` — manifest text;
+- `dependencies_kind: str = "requirements"` — `"requirements"` or
+  `"pyproject"`;
+- `dependencies_extra: str | None = None` — optional
+  `[project.optional-dependencies]` group for `"pyproject"`.
+
+A non-empty manifest is parsed with `parse_manifest` before any process is
+spawned, so a refused manifest raises `ManifestRejected` (or a `ValueError`
+for an invalid kind/extra) without provisioning. Dependency environments
+require a Python validator; a validator whose `.lang` is not `"python"` raises
+`NotImplementedError` before spawning.
+
+`codecell` also exports:
+
+- `configure_dependencies(**overrides) -> DepsConfig` — calls
+  `_deps_integrity.load_config(**overrides)` once, thread-safely, and seals the
+  result for the process. A second call raises `ConfigurationSealedError`,
+  which subclasses both `DependencyError` and `RuntimeError`.
+- `get_dependency_config() -> DepsConfig` — returns the sealed config. If
+  `configure_dependencies` was never called, this performs the single default
+  `load_config()` call (no overrides) and seals it. Environment-variable
+  changes after that point have no effect.
+- `describe_environment(dependencies=None, *, kind="requirements",
+  extra=None) -> str` and the compact `describe_for_tool_description(...)` —
+  use `_deps_describe` with interpreter facts alone or with a resolved set.
+  They parse and resolve without installing or constructing an
+  `EnvironmentCache`; offline they read the manifest index or resolve from a
+  configured wheelhouse, and otherwise raise `OfflineMiss`.
+
+### 14.2 Provisioning flow and the manifest index
+
+For a manifest (online):
+
+1. `parse_manifest` produces the accepted requirements.
+2. `verify_codecell_files(allow_unverified=True)` runs before provisioning
+   (see §14.5).
+3. `EnvironmentCache(config)` is constructed from the sealed config.
+4. `resolve(requirements, index_url=config.index_url, budgets=config.budgets)`
+   resolves concrete wheels without installing or running package code.
+5. `cache.lease_for(resolved)` verifies/reuses or builds the disposable venv
+   and returns a `Lease`.
+6. The cache-side manifest index entry is written atomically; if that write
+   fails, the lease is released and the error propagates.
+
+Offline (`config.offline=True`) performs no resolution against a network
+index and makes no network call:
+
+1. The cache-side manifest index is consulted first. A valid, unexpired entry
+   yields the recorded `ResolvedSet`, and `lease_for` leases the cached
+   environment. Expired, malformed, or unreadable entries are ignored and
+   removed. A hit best-effort refreshes `last_used`.
+2. With no index entry, a configured local `config.wheelhouse` is resolved
+   with `resolve(..., offline_wheelhouse=config.wheelhouse)`, provisioned only
+   from that wheelhouse, and recorded in the manifest index.
+3. Otherwise `OfflineMiss` is raised before any wheel source or network
+   operation.
+
+Manifest index layout: `<cache_root>/manifests/<key>.json`, where `<key>` is
+the SHA-256 of a compact JSON object containing the normalised manifest text,
+`kind`, normalised `extra`, and the running interpreter's implementation,
+full Python version, and normalised platform. The file is a JSON object with
+`format: 1`, `version: 1`, `created`, `last_used`, `python`,
+`implementation`, `platform`, `requirements`, and `wheels` (`name`, `version`,
+`filename`, `sha256`, `size`, plus `url` for completeness). Writes go through
+an exclusive temporary file in the same directory followed by `os.replace`;
+a failure leaves no temporary file and does not clobber an existing entry.
+Entries follow the same two clocks as cached environments (`entry_idle_ttl`
+and `cache_ttl`). `EnvironmentCache.sweep` cleans expired/malformed manifest
+index entries and stale temporary files, and their bytes count toward
+`cache_max_bytes`; the `manifests/` directory is not treated as an
+environment entry.
+
+### 14.3 Lease lifetime
+
+The lease returned by `lease_for` is held for the entire execution, including
+spawn, dispatch, and teardown. Both runtimes release it in a `finally` block
+so it is released on normal return, validation/runtime exceptions, timeout,
+and cancellation (`KeyboardInterrupt` or task cancellation), and when the
+manifest-index write fails after acquisition. Timeout and cancellation tear
+down the child process group on POSIX as in §3; on Windows the supervisor's
+Job Object handles the executor tree when available. Tests assert that no
+`inuse/` lease marker remains after timeout and after an index-write failure.
+
+### 14.4 Executor interpreter and isolation
+
+- `SubprocessRuntime` runs user code as `[lease.interpreter, "-c", code]`
+  instead of the validator's interpreter command. Validation still happens in
+  the host with the supplied validator. `env`, `cwd`, `workspace`, and `stdin`
+  behave as in §3.2.
+- `IpcSubprocessRuntime` runs the supervisor on the parent's own interpreter
+  (it imports codecell and owns the host protocol channel). Only the executor
+  process is started with the leased interpreter. The parent passes the path
+  to the supervisor as an optional `--executor <path>` command-line argument
+  to the bootstrap launcher; the supervisor passes it to
+  `_executor_command(executable)` -> `_launcher_command(..., executable=...)`.
+  The interpreter path is not placed in the executor's environment. The
+  launcher still inserts the parent's package root at `sys.path[0]`, so the
+  executor imports codecell runtime modules from the parent tree while
+  third-party dependencies come from the venv's site-packages. The supervisor
+  body still relays only data frames and validates the internal protocol;
+  `env` (allow-list default unless overridden), `cwd`, `workspace`, and
+  `stdin` apply to the executor as in §3.2, and tool calls still run in the
+  main process.
+
+### 14.5 Integrity checks
+
+Before dependency provisioning, the runtime calls
+`verify_codecell_files(allow_unverified=True)` from `_deps_integrity`. An
+`IntegrityError` (hash mismatch, unlisted file, symlink, bad manifest, or
+unreadable file) propagates and fails closed before any cache construction
+or provisioning. When the result is `UNVERIFIABLE` (editable or source
+install, missing `RECORD`, or a distribution that does not own the imported
+package), the runtime emits a `RuntimeWarning` and continues so development
+and source checkouts still work. The check runs on each dependency execution
+and is detection, not prevention: a same-uid process can still rewrite both
+a cache entry or a module and its `RECORD`; OS-enforced read-only isolation
+belongs to the 0.4 container/namespace backend.
+
+### 14.6 Honest limits
+
+- Dependency environments are not a sandbox. User code still runs with the
+  caller's uid, filesystem, and network unless the caller applies OS controls;
+  the disposable venv only isolates Python packages.
+- `NetworkWheelSource` reuses the resolver's URL policy and requires a
+  declared SHA-256, but the index response itself is trusted as resolver input;
+  mirror compromise and same-uid cache tampering remain detectable (via
+  manifest hashes) rather than preventable.
+- The manifest index is a cache of resolved metadata, not a security boundary;
+  offline lookup trusts only entries whose hashes still match the cached
+  environment's own manifest, and `lease_for` verifies the cache entry before
+  reuse.
+- Resolution still resolves for the running interpreter only; the venv uses
+  the same Python implementation/version/platform as the host. Selecting a
+  different interpreter for resolution is not supported.
+- The development environment is Linux. Windows and macOS behaviour is
+  exercised only by CI, not verified locally.

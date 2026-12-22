@@ -120,13 +120,37 @@ result = runtime.execute(
 
 参数和返回值共用一套 JSON 编解码（`codecell._wire`）。JSON 原生类型原样通过，`datetime`、`date`、`time`、`timedelta`、`Decimal`、`UUID`、`Path`、`set`、`frozenset`、`bytes` 和 `bytearray` 通过带标签的对象往返。其他类型会抛出 `CodecError`（`TypeError` 的子类），而不会被报告为工具失败。参数和返回值编码后上限为 1 MiB；`stdout`/`stderr` 各自仍然上限 64 KiB。每个帧都带 `protocol: 1`，版本不一致时调用会失败并给出可操作的错误信息。
 
+## 依赖环境
+
+`execute()` 可以接受可选的依赖清单。codecell 会解析清单，在没有安装任何东西的情况下为当前解释器解析出具体 wheel，在缓存目录中准备一个一次性 venv，然后用该 venv 的解释器运行用户代码。宿主解释器及其 site-packages 永远不会被修改。
+
+```python
+from codecell import NullValidator, SubprocessRuntime, configure_dependencies
+
+configure_dependencies(cache_dir="/var/cache/codecell")  # 每个进程调用一次
+runtime = SubprocessRuntime(NullValidator("python"))
+result = runtime.execute(
+    "import numpy; print(numpy.__version__)",
+    dependencies="numpy>=1.26",
+    dependencies_kind="requirements",
+)
+```
+
+- `dependencies` 默认是 `requirements.txt` 文本；传入 `dependencies_kind="pyproject"` 时按 `pyproject.toml` 解析（读取 `[project].dependencies` 以及由 `dependencies_extra` 指定的一个可选依赖组）。`None` 或 `""` 保持原有的宿主解释器路径。目前只支持 Python 校验器，其他语言会抛出 `NotImplementedError`。被拒绝的清单会抛出 `ManifestRejected`。
+- 部署期配置通过 `configure_dependencies(**overrides)` 设置，它封装 `load_config()` 并在进程剩余生命周期内固定配置。第二次调用会抛出 `ConfigurationSealedError`（同时是 `DependencyError` 和 `RuntimeError`）。如果从未调用，第一次使用依赖时会在不传覆盖参数的情况下调用一次 `load_config()`。`get_dependency_config()` 返回已固定的 `DepsConfig`；之后再修改环境变量不会生效。
+- `CODECELL_CACHE_DIR`、`CODECELL_OFFLINE`、`CODECELL_INDEX_URL`、`CODECELL_WHEELHOUSE`、`CODECELL_ENTRY_IDLE_TTL`、`CODECELL_CACHE_TTL`、`CODECELL_CACHE_MAX_BYTES`、`CODECELL_SWEEP_INTERVAL`、`CODECELL_MAX_PACKAGES`、`CODECELL_MAX_DOWNLOAD_BYTES`、`CODECELL_MAX_UNPACKED_BYTES`、`CODECELL_INSTALL_TIMEOUT` 只在配置时读取一次。显式参数优先于环境变量。
+- 在线解析使用唯一配置的 HTTPS 索引（默认 PyPI），下载 wheel 时校验 SHA-256，并在 `<cache_root>/manifests/` 下以规范化的清单、kind、extra 和解释器信息为键，原子地写入缓存侧清单索引。`offline=True` 时不会发起任何网络请求：只能使用已缓存环境（通过该清单索引找到）和配置的本地 `wheelhouse`，未命中会抛出 `OfflineMiss`。
+- 已准备环境的租约在整个执行期间保持，并在所有退出路径上释放，包括超时、取消和异常。`SubprocessRuntime` 使用 `[lease.interpreter, "-c", code]` 运行代码。`IpcSubprocessRuntime` 让 supervisor 继续运行在宿主解释器上（它持有协议通道），只让 executor 使用租到的解释器启动；解释器路径只作为 supervisor 的命令行参数传递，绝不写入用户可见的环境变量。`env`、`cwd`、`workspace`、`stdin` 仍然作用于运行用户代码的进程。
+- 在准备环境之前，codecell 会根据已安装 wheel 的 `RECORD` 校验自身包文件（`verify_codecell_files(allow_unverified=True)`）。校验不一致会直接失败；可编辑安装或源码安装无法校验时会发出 `RuntimeWarning` 并继续。
+- 只描述不安装：`describe_environment(dependencies=None, *, kind="requirements", extra=None)` 返回解释器信息；提供清单时还会返回解析出的 wheel 集合（紧凑版本是 `describe_for_tool_description`）。离线描述读取清单索引或从已配置的 wheelhouse 解析，绝不会创建环境。
+
 ## API
 
 ### `SubprocessRuntime(validator)`
 
 在子进程中执行代码。校验器提供语言标识和代码校验。
 
-#### `runtime.execute(code, *, namespace=None, timeout=None, env=None, cwd=None, workspace=None, stdin=None) -> CodeResult`
+#### `runtime.execute(code, *, namespace=None, timeout=None, env=None, cwd=None, workspace=None, stdin=None, dependencies=None, dependencies_kind="requirements", dependencies_extra=None) -> CodeResult`
 
 `SubprocessRuntime` 与 `IpcSubprocessRuntime` 都接受以下上下文参数（`IpcSubprocessRuntime` 还接受 `max_tool_calls` 和 `tool_timeout`）。
 
@@ -139,6 +163,9 @@ result = runtime.execute(
 | `cwd` | `str \| os.PathLike[str] \| None` | 子进程工作目录；`None` 继承调用方的目录。相对路径在调用时按调用方当前目录解析；路径不存在或不是目录会在启动前抛出 `ValueError`。不能与 `workspace` 同时使用 |
 | `workspace` | `str \| os.PathLike[str] \| None` | 显式的文件工作目录：不存在时自动创建（含父目录），作为子进程的工作目录，调用结束后内容保留。不能与 `cwd` 同时使用 |
 | `stdin` | `str \| bytes \| None` | 在 EOF 前写入子进程标准输入的数据。`str` 按 UTF-8 编码，`bytes` 原样写入；`None` 让标准输入指向 `os.devnull`（立即 EOF）。上限为 `MAX_INPUT_BYTES`（1 MiB）。被忽略、提前退出或被阻塞的标准输入都不会让 `execute()` 抛错或挂起；写入受 `timeout` 约束 |
+| `dependencies` | `str \| None` | 可选的清单文本。`None`/`""` 保持宿主解释器。其他值会让 codecell 解析、准备并租用一个一次性 venv，并用该解释器运行代码；只支持 Python 校验器 |
+| `dependencies_kind` | `str` | `"requirements"`（默认）或 `"pyproject"` |
+| `dependencies_extra` | `str \| None` | `"pyproject"` 清单可选使用的 `[project.optional-dependencies]` 组名 |
 
 > **默认环境变量已变更。** 默认 `env` 不再包含 `PYTHONPATH`、`VIRTUAL_ENV`、`LD_LIBRARY_PATH`、`SSL_CERT_FILE`、代理变量、`TZ` 和 `TERM`。需要时请显式传入，例如 `env={"PATH": os.environ["PATH"], "HTTPS_PROXY": "..."}`（显式映射会整体替换默认值，不会合并），或用 `env=dict(os.environ)` 恢复完整继承。变量名不能为空，且不能含 `=` 或 NUL；值不能含 NUL（违反时在启动任何进程之前抛出 `ValueError`）。
 

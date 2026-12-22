@@ -127,13 +127,76 @@ Arguments and results are capped at 1 MiB encoded; `stdout`/`stderr` remain capp
 64 KiB each. Every frame carries `protocol: 1`, and a mismatch fails the call with an
 actionable error.
 
+## Dependency environments
+
+`execute()` accepts an optional dependency manifest. codecell parses it,
+resolves concrete wheels for the current interpreter without installing
+anything, provisions a disposable venv under its cache, and runs the user
+code with that venv's interpreter. The host interpreter and its site-packages
+are never modified.
+
+```python
+from codecell import NullValidator, SubprocessRuntime, configure_dependencies
+
+configure_dependencies(cache_dir="/var/cache/codecell")  # once per process
+runtime = SubprocessRuntime(NullValidator("python"))
+result = runtime.execute(
+    "import numpy; print(numpy.__version__)",
+    dependencies="numpy>=1.26",
+    dependencies_kind="requirements",
+)
+```
+
+- `dependencies` is `requirements.txt` text by default; pass
+  `dependencies_kind="pyproject"` for `pyproject.toml` text
+  (`[project].dependencies` plus one optional group named by
+  `dependencies_extra`). `None` or `""` keeps the existing host-interpreter
+  path. Only Python validators are supported; other languages raise
+  `NotImplementedError`. A refused manifest raises `ManifestRejected`.
+- Deployment configuration is `configure_dependencies(**overrides)`, which
+  wraps `load_config()` and seals the process for the rest of its life. A
+  second call raises `ConfigurationSealedError` (a `DependencyError` and a
+  `RuntimeError`). If it is never called, the first dependency use calls
+  `load_config()` with no overrides once. `get_dependency_config()` returns the
+  sealed `DepsConfig`; later environment-variable changes are ignored.
+- `CODECELL_CACHE_DIR`, `CODECELL_OFFLINE`, `CODECELL_INDEX_URL`,
+  `CODECELL_WHEELHOUSE`, `CODECELL_ENTRY_IDLE_TTL`, `CODECELL_CACHE_TTL`,
+  `CODECELL_CACHE_MAX_BYTES`, `CODECELL_SWEEP_INTERVAL`,
+  `CODECELL_MAX_PACKAGES`, `CODECELL_MAX_DOWNLOAD_BYTES`,
+  `CODECELL_MAX_UNPACKED_BYTES`, and `CODECELL_INSTALL_TIMEOUT` are read once
+  at configuration time. Explicit arguments win over the environment.
+- Online resolution uses the single configured HTTPS index (PyPI by default),
+  fetches wheels with SHA-256 verification, and writes an atomic cache-side
+  manifest index under `<cache_root>/manifests/` keyed by the normalised
+  manifest, kind, extra, and interpreter facts. With `offline=True`, no
+  network call is made: cached environments (found through that manifest
+  index) and a configured local `wheelhouse` are the only sources, and a miss
+  raises `OfflineMiss`.
+- The lease on the provisioned environment is held for the whole execution
+  and released on every exit path, including timeout, cancellation, and
+  exceptions. `SubprocessRuntime` runs `[lease.interpreter, "-c", code]`.
+  `IpcSubprocessRuntime` keeps the supervisor on the host interpreter (it owns
+  the protocol) and starts only the executor with the leased interpreter; the
+  interpreter path is passed as a supervisor command-line argument, never in
+  the user-visible environment. `env`, `cwd`, `workspace`, and `stdin` still
+  apply to the user-code process.
+- Before provisioning, codecell verifies its own package files against the
+  installed wheel `RECORD` (`verify_codecell_files(allow_unverified=True)`).
+  A mismatch fails closed; editable or source installs where verification is
+  unavailable emit a `RuntimeWarning` and continue.
+- Describe without installing: `describe_environment(dependencies=None, *,
+  kind="requirements", extra=None)` returns the interpreter facts and, when a
+  manifest is given, the resolved wheel set (the compact variant is
+  `describe_for_tool_description`). Offline description reads the manifest
+  index or resolves from the configured wheelhouse; it never provisions.
+
 ## API
 
 ### `SubprocessRuntime(validator)`
 
 Execute code in a subprocess. The validator provides language identity and code validation.
 
-#### `runtime.execute(code, *, namespace=None, timeout=None, env=None, cwd=None, workspace=None, stdin=None) -> CodeResult`
+#### `runtime.execute(code, *, namespace=None, timeout=None, env=None, cwd=None, workspace=None, stdin=None, dependencies=None, dependencies_kind="requirements", dependencies_extra=None) -> CodeResult`
 
 Both `SubprocessRuntime` and `IpcSubprocessRuntime` accept the context options below
 (`IpcSubprocessRuntime` also accepts `max_tool_calls` and `tool_timeout`).
@@ -147,6 +210,9 @@ Both `SubprocessRuntime` and `IpcSubprocessRuntime` accept the context options b
 | `cwd` | `str \| os.PathLike[str] \| None` | Child working directory; `None` inherits the caller's directory. Relative paths resolve against the caller's cwd at call time; a missing or non-directory path raises `ValueError` before spawning. Cannot be combined with `workspace` |
 | `workspace` | `str \| os.PathLike[str] \| None` | Explicit directory for file work: created (including parents) when missing, used as the child's working directory, and its contents persist after the call. Cannot be combined with `cwd` |
 | `stdin` | `str \| bytes \| None` | Data fed to the child's stdin before EOF. `str` is encoded as UTF-8, `bytes` pass verbatim; `None` points stdin at `os.devnull` (immediate EOF). Capped at `MAX_INPUT_BYTES` (1 MiB). Ignored, early-exiting, or blocked stdin never raises or hangs `execute()`; the writer is bounded by `timeout` |
+| `dependencies` | `str \| None` | Optional manifest text. `None`/`""` keeps the host interpreter. Otherwise codecell parses, resolves, and leases a disposable venv and runs the code with the leased interpreter; only Python validators are supported |
+| `dependencies_kind` | `str` | `"requirements"` (default) or `"pyproject"` |
+| `dependencies_extra` | `str \| None` | Optional `[project.optional-dependencies]` group for `"pyproject"` manifests |
 
 > **Changed default environment.** The default `env` no longer carries `PYTHONPATH`,
 > `VIRTUAL_ENV`, `LD_LIBRARY_PATH`, `SSL_CERT_FILE`, proxy variables, `TZ`, or `TERM`. Pass
