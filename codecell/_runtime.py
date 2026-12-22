@@ -571,6 +571,84 @@ class _PipeDrain:
                     return
 
 
+def _disable_sigpipe_on_fd(fd: int) -> bool:
+    """Ask macOS not to generate ``SIGPIPE`` for writes to *fd* (macOS only).
+
+    Returns ``True`` when the descriptor flag was set.  Linux relies on the
+    writer thread blocking ``SIGPIPE``; macOS can deliver it process-wide, so
+    where available the descriptor-level flag is preferred because it leaves
+    the host's disposition untouched.
+    """
+    if not sys.platform.startswith("darwin"):
+        return False
+    try:
+        import fcntl
+    except ImportError:
+        return False
+    flag = getattr(fcntl, "F_SETNOSIGPIPE", None)
+    if flag is None:
+        return False
+    try:
+        fcntl.fcntl(fd, flag, 1)
+    except OSError:
+        return False
+    return True
+
+
+class _MainThreadSigpipeGuard:
+    """Temporarily ignore ``SIGPIPE`` on macOS while stdin writers run.
+
+    Linux delivers the signal from a broken pipe write to the writing thread,
+    so ``pthread_sigmask`` in that thread suffices.  macOS can deliver it to
+    another unblocked thread; a host whose ``SIGPIPE`` is ``SIG_DFL`` would
+    then terminate.  This guard, used only on the main thread when the host
+    disposition is ``SIG_DFL``, sets ``SIG_IGN`` for the writer lifetime and
+    restores it afterwards.  Nested guards share one process-wide change.
+    """
+
+    _lock = threading.Lock()
+    _count = 0
+    _changed = False
+    _saved: Any = None
+
+    def __init__(self) -> None:
+        self._active = False
+
+    def __enter__(self) -> _MainThreadSigpipeGuard:
+        if sys.platform != "darwin" or not hasattr(signal, "SIGPIPE"):
+            return self
+        if threading.current_thread() is not threading.main_thread():
+            return self
+        cls = type(self)
+        with cls._lock:
+            try:
+                if not cls._changed:
+                    previous = signal.getsignal(signal.SIGPIPE)
+                    if previous == signal.SIG_DFL:
+                        signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+                        cls._saved = previous
+                        cls._changed = True
+                if cls._changed:
+                    cls._count += 1
+                    self._active = True
+            except (OSError, ValueError):
+                pass
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        if not self._active:
+            return
+        self._active = False
+        cls = type(self)
+        with cls._lock:
+            cls._count -= 1
+            if cls._count == 0 and cls._changed:
+                saved, cls._saved = cls._saved, None
+                cls._changed = False
+                with contextlib.suppress(OSError, ValueError):
+                    signal.signal(signal.SIGPIPE, saved)
+
+
 class _StdinWriter:
     """Feed *data* to a child's stdin descriptor and close it.
 
@@ -601,9 +679,15 @@ class _StdinWriter:
         self._started = False
         self._nonblocking = False
         self._close_lock = threading.Lock()
+        self._sigpipe_guard: _MainThreadSigpipeGuard | None = None
         self._thread = threading.Thread(target=self._run, name=name, daemon=True)
 
     def start(self) -> None:
+        guard: _MainThreadSigpipeGuard | None = None
+        if not _disable_sigpipe_on_fd(self._fd):
+            guard = _MainThreadSigpipeGuard()
+            guard.__enter__()
+        self._sigpipe_guard = guard
         try:
             try:
                 os.set_blocking(self._fd, False)
@@ -613,6 +697,9 @@ class _StdinWriter:
             self._thread.start()
             self._started = True
         except BaseException:
+            self._sigpipe_guard = None
+            if guard is not None:
+                guard.__exit__(None, None, None)
             self._close_fd()
             raise
 
@@ -626,12 +713,17 @@ class _StdinWriter:
         using could hit a reused number, so nothing is closed.
         """
         self._stop.set()
-        if not self._started:
-            return
-        self._thread.join(timeout)
-        if self._thread.is_alive() and not self._nonblocking and os.name == "nt":
-            self._close_fd()
+        if self._started:
             self._thread.join(timeout)
+            if self._thread.is_alive() and not self._nonblocking and os.name == "nt":
+                self._close_fd()
+                self._thread.join(timeout)
+        # A writer still alive would keep the possibility of SIGPIPE, so the
+        # guard is only released once the thread has ended.
+        if not self._thread.is_alive():
+            guard, self._sigpipe_guard = self._sigpipe_guard, None
+            if guard is not None:
+                guard.__exit__(None, None, None)
 
     def _close_fd(self) -> None:
         with self._close_lock:
@@ -1345,9 +1437,24 @@ def _send_frame(
         else:
             outcome.append(None)
 
+    use_fd_flag = False
+    try:
+        stdin_obj = getattr(proc, "stdin", None)
+        if stdin_obj is not None:
+            use_fd_flag = _disable_sigpipe_on_fd(stdin_obj.fileno())
+    except (OSError, ValueError, AttributeError):
+        use_fd_flag = False
     writer = threading.Thread(target=run, name="codecell-stdin-write", daemon=True)
-    writer.start()
-    writer.join(None if timeout is None else max(timeout, 0.0))
+    guard: _MainThreadSigpipeGuard | None = None
+    if not use_fd_flag:
+        guard = _MainThreadSigpipeGuard()
+        guard.__enter__()
+    try:
+        writer.start()
+        writer.join(None if timeout is None else max(timeout, 0.0))
+    finally:
+        if guard is not None and not writer.is_alive():
+            guard.__exit__(None, None, None)
     if not outcome:
         return "timeout", None
     if outcome[0] is None:

@@ -47,13 +47,17 @@ def _child_env(runtime, **kwargs) -> dict[str, str]:
     # (PEP 538) when it starts, so the variable can appear without the
     # caller having passed it.  Drop that one value; anything else is real.
     coerced = child_env.get("LC_CTYPE") in ("C.UTF-8", "C.utf8", "UTF-8")
-    supplied = kwargs.get("env") or {}
-    if coerced and "LC_CTYPE" not in supplied and "LC_CTYPE" not in os.environ:
+    supplied = kwargs.get("env")
+    if supplied is None:
+        supplied = runtime_module._default_env()
+    if coerced and "LC_CTYPE" not in supplied:
         child_env.pop("LC_CTYPE")
-    # macOS injects __CF_USER_TEXT_ENCODING and a framework-venv interpreter
-    # sets __PYVENV_LAUNCHER__; neither comes from the caller.
+    # macOS injects __CF_USER_TEXT_ENCODING (even into an empty environment)
+    # and a framework-venv interpreter sets __PYVENV_LAUNCHER__; the runner's
+    # own environment may already contain either name, so the check is
+    # against what the caller supplied, not against os.environ.
     for injected in ("__CF_USER_TEXT_ENCODING", "__PYVENV_LAUNCHER__"):
-        if injected not in supplied and injected not in os.environ:
+        if injected not in supplied:
             child_env.pop(injected, None)
     return child_env
 

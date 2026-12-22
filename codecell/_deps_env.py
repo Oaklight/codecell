@@ -1123,6 +1123,10 @@ def _sha256_file(path: str) -> str:
     return digest.hexdigest()
 
 
+_RMTREE_ATTEMPTS = 5
+_RMTREE_DELAY_SECONDS = 0.05
+
+
 def _on_rm_error(func: Callable[..., Any], path: str, _exc: Any) -> None:
     with contextlib.suppress(OSError):
         os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
@@ -1130,10 +1134,28 @@ def _on_rm_error(func: Callable[..., Any], path: str, _exc: Any) -> None:
 
 
 def _rmtree(path: str) -> None:
-    if sys.version_info >= (3, 12):
-        shutil.rmtree(path, onexc=_on_rm_error)
-    else:
-        shutil.rmtree(path, onerror=_on_rm_error)
+    """Remove a tree, retrying transient Windows file locks.
+
+    Create-process helpers and antivirus scanners can hold freshly written
+    files briefly on Windows, so a single ``shutil.rmtree`` pass may fail
+    with ``PermissionError`` even after read-only bits are cleared.
+    """
+    last_error: OSError | None = None
+    for attempt in range(_RMTREE_ATTEMPTS):
+        try:
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(path, onexc=_on_rm_error)
+            else:
+                shutil.rmtree(path, onerror=_on_rm_error)
+            return
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            last_error = exc
+            if attempt + 1 < _RMTREE_ATTEMPTS:
+                time.sleep(_RMTREE_DELAY_SECONDS * (attempt + 1))
+    if last_error is not None:
+        raise last_error
 
 
 def _remove_entry(path: str) -> bool:
@@ -1674,11 +1696,48 @@ def _hostname() -> str:
 
 
 def _pid_is_alive(pid: int) -> bool | None:
-    """Return True/False on POSIX, or None where the pid cannot be checked."""
-    if os.name != "posix":
-        return None
+    """Return True/False when liveness can be checked, or None otherwise."""
     if pid <= 0:
         return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+        except (ImportError, OSError):
+            return None
+        win_dll = getattr(ctypes, "WinDLL", None)
+        if win_dll is None:
+            return None
+        try:
+            kernel32 = win_dll("kernel32", use_last_error=True)
+            open_process = kernel32.OpenProcess
+            open_process.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            open_process.restype = wintypes.HANDLE
+            get_exit_code_process = kernel32.GetExitCodeProcess
+            get_exit_code_process.argtypes = [
+                wintypes.HANDLE,
+                ctypes.POINTER(wintypes.DWORD),
+            ]
+            get_exit_code_process.restype = wintypes.BOOL
+            close_handle = kernel32.CloseHandle
+            close_handle.argtypes = [wintypes.HANDLE]
+            close_handle.restype = wintypes.BOOL
+            # PROCESS_QUERY_LIMITED_INFORMATION (Vista+) works for most
+            # same-user processes; denied access still proves existence.
+            handle = open_process(0x1000, False, pid)
+            if not handle:
+                return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED
+            try:
+                exit_code = wintypes.DWORD()
+                if not get_exit_code_process(handle, ctypes.byref(exit_code)):
+                    return None
+                return exit_code.value == 259  # STILL_ACTIVE
+            finally:
+                close_handle(handle)
+        except (AttributeError, OSError, ValueError, ctypes.ArgumentError):
+            return None
+    if os.name != "posix":
+        return None
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -2424,7 +2483,8 @@ class EnvironmentCache:
                     deadline=deadline,
                     cwd=wheels_staging,
                 )
-            shutil.rmtree(wheels_dir, ignore_errors=True)
+            with contextlib.suppress(OSError):
+                _rmtree(wheels_dir)
             self._remaining_budget(deadline, "writing entry manifest")
             try:
                 os.unlink(_building_marker_path(entry_dir))
@@ -2470,7 +2530,8 @@ class EnvironmentCache:
             if not published and entry_started:
                 with contextlib.suppress(DependencyError):
                     _remove_entry(entry_dir)
-            shutil.rmtree(wheels_staging, ignore_errors=True)
+            with contextlib.suppress(OSError):
+                _rmtree(wheels_staging)
 
     def _touch(self, entry_dir: str) -> None:
         try:

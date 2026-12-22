@@ -100,6 +100,7 @@ import importlib.metadata
 import io
 import json
 import math
+import ntpath
 import os
 import posixpath
 import re
@@ -289,19 +290,22 @@ def default_cache_root(
     Linux and other POSIX systems honour ``XDG_CACHE_HOME``; Windows uses
     ``%LOCALAPPDATA%\\codecell\\Cache``; macOS uses
     ``~/Library/Caches/codecell``.  The *platform_name* and *environ*
-    arguments exist for deterministic tests.
+    arguments exist for deterministic tests; the separator style follows
+    *platform_name*, not the running host.
     """
     plat = sys.platform if platform_name is None else platform_name
     env = os.environ if environ is None else environ
     home = env.get("HOME") or env.get("USERPROFILE") or os.path.expanduser("~")
     if plat.startswith("win"):
-        base = env.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
-        return os.path.join(base, "codecell", "Cache")
+        join = ntpath.join
+        base = env.get("LOCALAPPDATA") or join(home, "AppData", "Local")
+        return join(base, "codecell", "Cache")
+    join = posixpath.join
     if plat == "darwin":
-        return os.path.join(home, "Library", "Caches", "codecell")
+        return join(home, "Library", "Caches", "codecell")
     xdg = env.get("XDG_CACHE_HOME")
-    base = xdg if xdg else os.path.join(home, ".cache")
-    return os.path.join(base, "codecell")
+    base = xdg if xdg else join(home, ".cache")
+    return join(base, "codecell")
 
 
 def _default_cache_root_from_env(env: Mapping[str, str], home: str | None) -> str:
