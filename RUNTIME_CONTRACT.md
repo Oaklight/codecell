@@ -432,3 +432,69 @@ side reaches across the wire.
 | Change | Issue | Effect on this document |
 |---|---|---|
 | Frame integrity across a shared interpreter | #21 | Implemented: supervisor/executor split, data-only internal channel, host frames built only by the supervisor, Linux non-dumpable (supervisor, executor, and calling parent during `execute()`), Windows Job Object with fallback, bounded supervisor queues. Residual same-uid kill/parent-proc after restore, non-Linux dumpable gaps, and Windows Job Object API failure are documented in §3 |
+
+## 12. Dependency environment description (#46)
+
+`codecell._deps_describe` renders the execution environment from the running
+interpreter and, when given, a `ResolvedSet`. The functions are pure: no
+network, no installs, no side effects, deterministic ordering, ASCII output.
+
+`describe_environment(resolved=None)` produces a multi-line text format
+marked by `format_version: 1` on its first line:
+
+- `interpreter:` line of space-separated `key=value` fields: `implementation`
+  (`sys.implementation.name`), `version` (`platform.python_version()`),
+  `platform` (`sysconfig.get_platform()` with `-` replaced by `_`, the wheel-tag
+  spelling), `machine`, `os`, `venv_module=yes|no`, `ensurepip=yes|no`,
+  `codecell_requires_python="<range>"` (the `Requires-Python` of the installed
+  `codecell` distribution, double-quoted, with one shared fallback constant
+  when the metadata is unavailable) and `supported=yes|no|unknown` for the
+  running interpreter. `supported` is computed only for the simple `>=X.Y`
+  form; any other specifier gives `unknown`.
+- When `resolved` is given, `resolved_for:` records the set's
+  `implementation`, `python` and `platform` (platform spelled as above). If any
+  of them differs from the running interpreter, a `mismatch:` line follows with
+  `<field> resolved=<x> running=<y>` items joined by `; ` (a resolved `3.12`
+  matches the running `3.12.3`).
+- Under `requested:` one indented line per requirement, sorted by name,
+  specifier, extras and marker: `name[extras]specifier -> version (wheel
+  filename)` (no space between name, extras and specifier). A requirement with pinned hashes carries a `[hashed]` flag (digests
+  are never printed). When several wheels share a name the best one is shown:
+  highest version (best-effort dotted ordering, pre-releases below the
+  release), then first sorted filename; the others follow as
+  `also: version (filename), ...` in this long form only.
+- A requirement without a wheel prints `(skipped: marker <text>)` when it has
+  an environment marker, else `(no matching wheel)`. The resolver may also drop
+  a marker-excluded requirement silently; such requirements are not reported
+  because a `ResolvedSet` carries no record of them.
+- `transitive:` lists wheels not named by a requirement as
+  `name==version (wheel filename)`, sorted; `none` when empty.
+
+Every manifest-derived value (names, extras, specifiers, filenames, markers,
+resolved facts) is reduced to the charset `[A-Za-z0-9._+\-~=<>!,;\[\]()*@: ]`:
+control characters are dropped and any other character becomes `?`. The text
+is meant for LLM-facing tool descriptions, so a crafted manifest cannot inject
+extra lines or instructions.
+
+`describe_for_tool_description(resolved=None, *, max_chars=1200)` returns a
+single-paragraph variant (short form: no `also:` list). `max_chars` must be an
+`int`, not a `bool`, and at least 64, else `ValueError`. The text is built from
+whole pieces: interpreter facts, then requested entries in order, then
+transitive wheels. When too long, whole entries are dropped from the tail of the
+transitive list first, then from the tail of the requested list, and the text
+ends with `...(N more requested, M more transitive)` (entry counts). Entries
+are never cut. If even the interpreter facts plus that marker do not fit, whole
+interpreter sentences are kept (word-boundary cut if not even one fits) and
+`...(truncated)` is appended. The result never exceeds `max_chars`.
+
+Example:
+
+```
+format_version: 1
+interpreter: implementation=cpython version=3.12.3 platform=linux_x86_64 machine=x86_64 os=Linux venv_module=yes ensurepip=yes codecell_requires_python=">=3.10" supported=yes
+resolved_for: implementation=cpython python=3.12.3 platform=linux_x86_64
+requested:
+  requests[socks]>=2 -> 2.32.0 (requests-2.32.0-py3-none-any.whl)
+  pywin32>=300 -> (skipped: marker sys_platform == ?win32?)
+transitive: idna==3.7 (idna-3.7-py3-none-any.whl)
+```
