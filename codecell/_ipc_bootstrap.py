@@ -11,6 +11,16 @@ the Popen; ``close_fds=True``), never the host protocol descriptors.  After
 executor start those data pipes are relocated above 256 and fds 0/1 are
 pointed at ``os.devnull`` before user code runs.
 
+When the caller requests dependency environments, the parent starts the
+supervisor with an optional ``--executor <path>`` argument naming the leased
+disposable venv interpreter.  The supervisor keeps running on the parent's
+own interpreter (it imports codecell and owns the host protocol), while the
+executor is started with that interpreter; the launcher still inserts the
+parent's package root at ``sys.path[0]`` so the executor imports codecell's
+runtime modules from the parent tree and third-party dependencies from the
+venv's site-packages.  The interpreter path travels only as the supervisor's
+own command-line argument, never in the executor's environment.
+
 Internal channel
 ----------------
 
@@ -112,7 +122,7 @@ import sys
 import threading
 import time
 import warnings
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from ._wire import (
@@ -603,7 +613,13 @@ class _ExecutorWriteFailed(Exception):
         self.cause = cause
 
 
-def _launcher_command(module: str, *, forward_path: bool) -> list[str]:
+def _launcher_command(
+    module: str,
+    *,
+    forward_path: bool,
+    executable: str | None = None,
+    args: Sequence[str] = (),
+) -> list[str]:
     """Build the ``python -c`` command that starts ``codecell.<module>.main``.
 
     The process may start in a directory that holds modules shadowing the
@@ -616,6 +632,11 @@ def _launcher_command(module: str, *, forward_path: bool) -> list[str]:
     it right before user code runs; nothing is added to it, so the package
     root is importable by user code only if it was on the path already.  The
     supervisor runs no user code and keeps the filtered path.
+
+    *executable* selects the interpreter to run (default: ``sys.executable``);
+    dependency environments pass the leased venv interpreter for the
+    executor.  Extra command-line *args* are appended after the ``-c`` script
+    and arrive in ``sys.argv[1:]``.
     """
     package_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     # tokenize/linecache: the executor formats tracebacks after the path is restored.
@@ -637,12 +658,26 @@ def _launcher_command(module: str, *, forward_path: bool) -> list[str]:
         "import codecell._runtime",
         "main(_path)" if forward_path else "main()",
     ]
-    return [sys.executable, "-c", "\n".join(lines)]
+    return [executable or sys.executable, "-c", "\n".join(lines), *args]
 
 
-def _executor_command() -> list[str]:
-    """Run the executor bootstrap from the supervisor's own package tree."""
-    return _launcher_command("_ipc_executor", forward_path=True)
+def _executor_command(executable: str | None = None) -> list[str]:
+    """Run the executor bootstrap from the supervisor's own package tree.
+
+    *executable* overrides the interpreter (used for a leased dependency
+    environment); the launcher still pins the supervisor's package root on
+    ``sys.path``.
+    """
+    return _launcher_command("_ipc_executor", forward_path=True, executable=executable)
+
+
+def _executor_from_argv(argv: Sequence[str]) -> str | None:
+    """Parse the optional ``--executor <path>`` bootstrap argument."""
+    if not argv:
+        return None
+    if len(argv) == 2 and argv[0] == "--executor" and argv[1]:
+        return argv[1]
+    raise ValueError(f"unexpected bootstrap arguments: {list(argv)!r}")
 
 
 def _json_line(msg: dict[str, Any], *, max_bytes: int | None = None) -> str:
@@ -1016,8 +1051,15 @@ def _supervise(
         return False
 
 
-def main() -> None:
-    """Supervisor entry point."""
+def main(executor: str | None = None) -> None:
+    """Supervisor entry point.
+
+    Args:
+        executor: Optional interpreter path for the executor process (the
+            leased dependency venv).  When ``None``, an optional
+            ``--executor <path>`` command-line argument is read instead; the
+            supervisor itself always runs on the parent's interpreter.
+    """
     _set_non_dumpable()
     proto_in, proto_out = _reserve_protocol_channel()
     host_write_lock = threading.Lock()
@@ -1029,6 +1071,23 @@ def main() -> None:
                 proto_out.flush()
         except (OSError, ValueError) as exc:
             raise _HostGone from exc
+
+    try:
+        if executor is None:
+            executor = _executor_from_argv(sys.argv[1:])
+    except ValueError as exc:
+        write_host_line(
+            _json_line(
+                {
+                    "type": "done",
+                    "protocol": PROTOCOL_VERSION,
+                    "stdout": "",
+                    "stderr": f"Invalid bootstrap arguments: {exc}\n",
+                    "rc": 1,
+                }
+            )
+        )
+        return
 
     def fail_init(message: str) -> None:
         write_host_line(
@@ -1098,7 +1157,7 @@ def main() -> None:
             exec_popen_kwargs["cwd"] = exec_cwd
         try:
             proc = subprocess.Popen(
-                _executor_command(),
+                _executor_command(executor),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,

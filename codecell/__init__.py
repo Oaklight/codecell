@@ -14,6 +14,22 @@ Quick start::
     print(result.stdout)  # "3\\n"
 """
 
+from ._deps_runtime import (
+    ConfigurationSealedError,
+    configure_dependencies,
+    describe_environment,
+    describe_for_tool_description,
+    get_dependency_config,
+)
+from ._deps_types import (
+    BudgetExceeded,
+    DependencyError,
+    DepsConfig,
+    IntegrityError,
+    ManifestRejected,
+    OfflineMiss,
+    ResolutionError,
+)
 from ._errors import ToolError
 from ._runtime import (
     MAX_INPUT_BYTES,
@@ -32,17 +48,29 @@ __version__ = "0.3.1"
 
 __all__ = [
     "BaseRuntime",
+    "BudgetExceeded",
     "CodeResult",
     "CodecError",
+    "ConfigurationSealedError",
+    "DependencyError",
+    "DepsConfig",
+    "IntegrityError",
     "IpcSubprocessRuntime",
     "MAX_INPUT_BYTES",
     "MAX_OUTPUT_BYTES",
     "MAX_TOOL_VALUE_BYTES",
+    "ManifestRejected",
     "NullValidator",
+    "OfflineMiss",
     "PROTOCOL_VERSION",
+    "ResolutionError",
     "SubprocessRuntime",
     "ToolError",
     "Validator",
     "__version__",
+    "configure_dependencies",
+    "describe_environment",
+    "describe_for_tool_description",
+    "get_dependency_config",
     "truncate",
 ]
