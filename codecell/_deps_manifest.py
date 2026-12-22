@@ -623,15 +623,9 @@ def _strip_hashes(line: str, *, source_package: str | None) -> tuple[str, tuple[
             cut = start
             idx -= 1
             continue
-        if tok == "--hash":
-            if idx == 0:
-                raise ManifestRejected(
-                    f"malformed --hash option in {line!r}",
-                    package=source_package,
-                    reason="bad_requirement",
-                )
-            prev_start, _prev_end, digest = spans[idx - 1]
-            collected.append(_validate_hash(digest, line=line, package=source_package))
+        if idx >= 1 and spans[idx - 1][2] == "--hash":
+            prev_start = spans[idx - 1][0]
+            collected.append(_validate_hash(tok, line=line, package=source_package))
             cut = prev_start
             idx -= 2
             continue
@@ -713,7 +707,7 @@ def _parse_requirement_text(
     hashes: tuple[str, ...] = ()
     core = line
     if allow_hashes:
-        core, hashes = _strip_hashes(line, source_package=source_package)
+        core, hashes = _strip_hashes(line, source_package=_leading_name(line) or source_package)
         core = core.strip()
     left, marker = _split_marker(core)
     left = left.strip()
