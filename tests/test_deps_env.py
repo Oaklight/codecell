@@ -471,8 +471,22 @@ def test_budget_unpacked_size(tmp_path: Path) -> None:
     assert list((Path(cache.cache_root) / "tmp").iterdir()) == []
 
 
-@requires_ensurepip
-def test_budget_timeout_with_slow_installer(tmp_path: Path) -> None:
+def test_budget_timeout_with_slow_installer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Build the venv structure without a subprocess, so the budget expires in
+    # the pip-install step this test exercises.  A real `venv` creation under
+    # a 50 ms timeout just kills an interpreter mid-write, and Windows can
+    # hold the half-created tree for longer than the cleanup retry window.
+    monkeypatch.setattr(
+        EnvironmentCache,
+        "_create_venv",
+        lambda self, venv_dir, **kwargs: os.makedirs(venv_dir, exist_ok=True),
+    )
+    monkeypatch.setattr(
+        EnvironmentCache, "_venv_has_pip", lambda self, interpreter, **kwargs: True
+    )
+
     def slow_runner(
         argv: list[str],
         *,
