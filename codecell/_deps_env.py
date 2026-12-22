@@ -1862,7 +1862,7 @@ class EnvironmentCache:
                 self._wheel_source = _WheelhouseSource(config.wheelhouse, offline=False)
             else:
                 self._wheel_source = NetworkWheelSource()
-            self.sweep()
+            self.sweep(force=True)
         except OSError as exc:
             raise DependencyError(
                 f"cannot initialise dependency cache: {exc}",
@@ -2613,6 +2613,9 @@ class EnvironmentCache:
         except BaseException:
             lease.release()
             raise
+        # Enforce the cache size cap promptly after provisioning; the new
+        # entry is leased so it is not evicted, other entries are.
+        self.sweep(force=True)
         return lease
 
     def _collect_manifest_index(self, now: float) -> int:

@@ -439,9 +439,11 @@ def test_default_cache_dir_is_resolved_once_from_env_snapshot(monkeypatch, tmp_p
     monkeypatch.setenv("USERPROFILE", str(home_b))
     monkeypatch.setenv("XDG_CACHE_HOME", str(xdg_a))
     monkeypatch.setenv("CODECELL_CACHE_DIR", str(tmp_path / "other"))
-    assert load_config().cache_dir == os.path.abspath(str(home_b / ".cache" / "codecell"))
-    monkeypatch.setenv("XDG_CACHE_HOME", str(xdg_a))
+    assert load_config().cache_dir == os.path.abspath(str(tmp_path / "other"))
+    monkeypatch.delenv("CODECELL_CACHE_DIR")
     assert load_config().cache_dir == os.path.abspath(str(xdg_a / "codecell"))
+    monkeypatch.delenv("XDG_CACHE_HOME")
+    assert load_config().cache_dir == os.path.abspath(str(home_b / ".cache" / "codecell"))
     assert cfg.cache_dir == os.path.abspath(str(home_a / ".cache" / "codecell"))
 
 
