@@ -432,3 +432,102 @@ side reaches across the wire.
 | Change | Issue | Effect on this document |
 |---|---|---|
 | Frame integrity across a shared interpreter | #21 | Implemented: supervisor/executor split, data-only internal channel, host frames built only by the supervisor, Linux non-dumpable (supervisor, executor, and calling parent during `execute()`), Windows Job Object with fallback, bounded supervisor queues. Residual same-uid kill/parent-proc after restore, non-Linux dumpable gaps, and Windows Job Object API failure are documented in §3 |
+
+## 10. Dependency environments (epic #43, #45)
+
+This section covers `codecell._deps_env` (`EnvironmentCache`). It does not
+change the execution contract in §2–§7. codecell provisions disposable virtual
+environments for caller-declared dependencies and never modifies the host
+interpreter or its site-packages.
+
+### Configuration and immutability
+
+- `EnvironmentCache` takes the frozen `DepsConfig` at construction and keeps
+  it. It exposes read-only properties (`config`, `cache_root`) and no setters.
+- Environment variables are read once by `_deps_integrity.load_config` (#47),
+  not by `EnvironmentCache`. `config.cache_dir` overrides the default root.
+- Default cache root: `$XDG_CACHE_HOME/codecell` or `~/.cache/codecell` on
+  Linux (also used for other POSIX systems); `~/Library/Caches/codecell` on
+  macOS; `%LOCALAPPDATA%\codecell\Cache` on Windows.
+
+### Cache layout and permissions
+
+- Key: SHA-256 of implementation, Python version, platform tag and
+  `ResolvedSet.spec_hash()`.
+- Layout: `<root>/envs/<key>/venv/`, `<root>/envs/<key>/manifest.json`,
+  `<root>/locks/<key>.lock`, `<root>/tmp/build-*/`, `<root>/last_sweep`.
+- On POSIX the root must be a real directory (not a symlink), owned by the
+  effective uid, and not group- or world-writable (`st_mode & 0o022 == 0`).
+  New cache directories are created mode `0700`. A root failing these checks
+  is refused with `DependencyError` (`cache-root-owner` /
+  `cache-root-permissions` / `cache-root-invalid`).
+- On Windows the POSIX owner/mode checks do not apply (owner/mode bits are
+  not meaningful there); the root must still be a real directory. Directory
+  ACLs are left to the deployment.
+
+### Entry manifest
+
+`manifest.json` (`ENTRY_MANIFEST_NAME`) is written in the staging directory
+before the entry is moved into `envs/`. Version 1 fields: `version` (`1`),
+`key`, `key_inputs` (`implementation`, `python`, `platform`, `spec_hash`),
+`created`, `last_used`, `interpreter` (relative path), `wheels` (name, version,
+filename, sha256), and `files`. `files` lists every file below the entry
+except `manifest.json`, sorted by POSIX-style relative path, with `sha256` and
+`size`; a POSIX symlink is recorded with the SHA-256 and length of its target
+text plus a `symlink` field. Module #47 verifies this list for
+`verify_cache_entry`.
+
+### Provisioning (atomic, wheel-only)
+
+1. A cache hit requires a valid manifest whose key matches the directory,
+   an existing interpreter, and neither TTL expired; it updates `last_used`.
+2. A miss in offline mode requires every wheel to exist in
+   `config.wheelhouse`; otherwise `OfflineMiss` is raised before any fetch or
+   network attempt.
+3. Wheels are fetched through the injectable `WheelSource` protocol
+   (`fetch(wheel, dest_dir) -> local path`). The default source only copies
+   from `config.wheelhouse`; the networked source belongs to the integration
+   step. Each fetched wheel's SHA-256 is verified when provided.
+4. Budgets are enforced: package count, download bytes, unpacked wheel bytes
+   (pre-checked from zip metadata and enforced while extracting), and
+   `Budgets.install_timeout` on every subprocess (`BudgetExceeded`).
+5. The venv is created in `<root>/tmp/build-*/venv` with the stdlib `venv`
+   module (with pip). If `ensurepip` is unavailable (for example Debian
+   system Python), the error names the missing `python3-venv` package.
+6. Wheels are installed inside the venv with
+   `pip --isolated install --no-index --no-deps --only-binary=:all:
+   --find-links <staging wheels>` and no cache. If pip is absent, wheels are
+   unpacked into the venv's site-packages with path, symlink, special-file
+   and containment checks. Package code is never executed at install time.
+7. A per-key lock file (`O_CREAT|O_EXCL`, created mode `0600`, carrying pid,
+   timestamp and token; stale after `lock_stale_seconds`, default 600 s) makes
+   provisioning exclusive. Concurrent callers wait for the winner and reuse
+   the finished entry. Locks do not use `fcntl`.
+8. On success the staging directory is moved into `envs/` with `os.replace`.
+   On any failure the staging directory is removed; no partial entry is left.
+
+### TTL, size cap and sweep
+
+- Defaults: per-entry idle TTL 24 h, total-cache absolute TTL 7 days from
+  creation, size cap 2 GiB, sweep interval 1 h.
+- An entry survives only while **both** clocks hold:
+  `now - last_used <= entry_idle_ttl` and `now - created <= cache_ttl`.
+  Expired entries are removed; then remaining entries are evicted
+  oldest-first (by `last_used`) until the total size is under
+  `cache_max_bytes`.
+- A busy entry (its lock file is held by an active run) is never deleted.
+- `sweep(force=False)` is synchronous and runs at construction and before
+  provisioning, throttled by `<root>/last_sweep` to at most once per
+  `sweep_interval`; `force=True` bypasses the throttle for tests. There is no
+  background thread. The clock is injectable (`time_fn`, default `time.time`).
+
+### Platform verification status
+
+Linux is verified in development and CI. The code uses portable paths,
+`venv/Scripts/python.exe` on Windows vs `venv/bin/python` elsewhere, and
+lock files in place of `fcntl`; it makes no symlink assumptions beyond
+recording them in the manifest. macOS and Windows behaviour is written but
+**unverified** in this change; it is expected to be covered by
+`verify-published`. The resolver (#44), sealed config loading and integrity
+verification (#47), and the networked wheel source are wired in their own
+issues.

@@ -1,0 +1,574 @@
+"""Tests for disposable dependency environments, TTL cache and offline mode (#45)."""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import io
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from codecell._deps_env import EnvironmentCache, default_cache_root
+from codecell._deps_types import (
+    BudgetExceeded,
+    Budgets,
+    DependencyError,
+    DepsConfig,
+    OfflineMiss,
+    ResolvedSet,
+    ResolvedWheel,
+)
+
+
+class FakeClock:
+    def __init__(self, now: float = 1_700_000_000.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def _make_wheel(
+    wheelhouse: Path,
+    *,
+    name: str = "mymod",
+    version: str = "1.0.0",
+    module: str | None = None,
+    body: str = "X = 42\n",
+) -> ResolvedWheel:
+    mod = module or name
+    filename = f"{name}-{version}-py3-none-any.whl"
+    dist_info = f"{name}-{version}.dist-info"
+    members = {
+        f"{mod}.py": body,
+        f"{dist_info}/METADATA": f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n",
+        f"{dist_info}/WHEEL": (
+            "Wheel-Version: 1.0\nGenerator: codecell-tests\nRoot-Is-Purelib: true\n"
+            "Tag: py3-none-any\n"
+        ),
+    }
+    record_names = [*members, f"{dist_info}/RECORD"]
+    members[f"{dist_info}/RECORD"] = "".join(f"{entry},,\n" for entry in record_names)
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for member_name, content in members.items():
+            archive.writestr(member_name, content)
+    raw = buffer.getvalue()
+    wheelhouse.mkdir(parents=True, exist_ok=True)
+    (wheelhouse / filename).write_bytes(raw)
+    return ResolvedWheel(
+        name=name,
+        version=version,
+        filename=filename,
+        sha256=hashlib.sha256(raw).hexdigest(),
+        size=len(raw),
+    )
+
+
+def _resolved(
+    *wheels: ResolvedWheel,
+    python: str = "3.12.0",
+    implementation: str = "cpython",
+    platform: str = "linux-x86_64",
+) -> ResolvedSet:
+    return ResolvedSet(
+        python=python,
+        implementation=implementation,
+        platform=platform,
+        wheels=tuple(wheels),
+    )
+
+
+def _config(cache_dir: Path, **kwargs: object) -> DepsConfig:
+    return DepsConfig(cache_dir=str(cache_dir), **kwargs)
+
+
+def _tree_size(root: Path) -> int:
+    total = 0
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for name in filenames:
+            with contextlib.suppress(OSError):
+                total += os.lstat(os.path.join(dirpath, name)).st_size
+    return total
+
+
+def test_default_cache_root_per_os() -> None:
+    assert default_cache_root("linux", {"HOME": "/home/me"}) == "/home/me/.cache/codecell"
+    assert (
+        default_cache_root("linux", {"HOME": "/home/me", "XDG_CACHE_HOME": "/xdg"})
+        == "/xdg/codecell"
+    )
+    assert (
+        default_cache_root("darwin", {"HOME": "/Users/me"}) == "/Users/me/Library/Caches/codecell"
+    )
+    assert default_cache_root(
+        "win32", {"LOCALAPPDATA": r"C:\Users\me\AppData\Local", "USERPROFILE": r"C:\Users\me"}
+    ) == os.path.join(r"C:\Users\me\AppData\Local", "codecell", "Cache")
+
+
+def test_config_is_frozen_and_override_wins(tmp_path: Path) -> None:
+    config = _config(tmp_path / "override")
+    cache = EnvironmentCache(config, time_fn=FakeClock())
+    assert cache.cache_root == str(tmp_path / "override")
+    assert cache.config is config
+    with pytest.raises(AttributeError):
+        cache.config = _config(tmp_path / "other")
+
+
+def test_cache_miss_then_hit_updates_last_used_and_manifest(tmp_path: Path) -> None:
+    wheelhouse = tmp_path / "wheels"
+    wheel = _make_wheel(wheelhouse)
+    clock = FakeClock()
+    cache = EnvironmentCache(
+        _config(tmp_path / "cache", wheelhouse=str(wheelhouse)), time_fn=clock
+    )
+    resolved = _resolved(wheel)
+    interpreter = cache.interpreter_for(resolved)
+    assert os.path.isfile(interpreter)
+    envs = Path(cache.cache_root) / "envs"
+    entries = list(envs.iterdir())
+    assert len(entries) == 1
+    entry = entries[0]
+    manifest_path = entry / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["version"] == 1
+    assert manifest["key"] == entry.name
+    assert manifest["key_inputs"] == {
+        "implementation": "cpython",
+        "python": "3.12.0",
+        "platform": "linux-x86_64",
+        "spec_hash": resolved.spec_hash(),
+    }
+    assert manifest["created"] == clock.now
+    assert manifest["last_used"] == clock.now
+    paths = [record["path"] for record in manifest["files"]]
+    assert paths == sorted(paths)
+    assert "manifest.json" not in paths
+    module_record = next(
+        record for record in manifest["files"] if record["path"].endswith("site-packages/mymod.py")
+    )
+    assert module_record["sha256"] == hashlib.sha256(b"X = 42\n").hexdigest()
+    assert module_record["size"] == len(b"X = 42\n")
+    clock.advance(120)
+    assert cache.interpreter_for(resolved) == interpreter
+    updated = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert updated["created"] == manifest["created"]
+    assert updated["last_used"] == clock.now
+    assert len(list(envs.iterdir())) == 1
+
+
+def test_installed_interpreter_imports_module_from_wheel(tmp_path: Path) -> None:
+    wheelhouse = tmp_path / "wheels"
+    wheel = _make_wheel(wheelhouse)
+    cache = EnvironmentCache(
+        _config(tmp_path / "cache", wheelhouse=str(wheelhouse)), time_fn=FakeClock()
+    )
+    interpreter = cache.interpreter_for(_resolved(wheel))
+    proc = subprocess.run(
+        [interpreter, "-c", "import mymod; print(mymod.X)"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.stdout.strip() == "42"
+
+
+def test_provisioning_leaves_host_environment_untouched(tmp_path: Path) -> None:
+    wheelhouse = tmp_path / "wheels"
+    module = "ccmod_" + os.urandom(4).hex()
+    wheel = _make_wheel(wheelhouse, name=module, module=module)
+    cache = EnvironmentCache(
+        _config(tmp_path / "cache", wheelhouse=str(wheelhouse)), time_fn=FakeClock()
+    )
+    before_path = list(sys.path)
+    interpreter = cache.interpreter_for(_resolved(wheel))
+    assert os.path.commonpath([cache.cache_root, os.path.abspath(interpreter)]) == (
+        cache.cache_root
+    )
+    assert sys.path == before_path
+    assert module not in sys.modules
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            f"import importlib.util; print(importlib.util.find_spec({module!r}) is None)",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert probe.stdout.strip() == "True"
+
+
+def test_offline_miss_no_wheelhouse_makes_no_network_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _boom(*args: object, **kwargs: object) -> None:
+        raise AssertionError("network attempt in offline mode")
+
+    monkeypatch.setattr(socket, "socket", _boom)
+    monkeypatch.setattr(urllib.request, "urlopen", _boom)
+    wheel = _make_wheel(tmp_path / "wheels")
+    cache = EnvironmentCache(_config(tmp_path / "cache", offline=True), time_fn=FakeClock())
+    with pytest.raises(OfflineMiss):
+        cache.interpreter_for(_resolved(wheel))
+    assert list((Path(cache.cache_root) / "envs").iterdir()) == []
+
+
+def test_offline_miss_wheel_not_in_wheelhouse(tmp_path: Path) -> None:
+    wheel = _make_wheel(tmp_path / "source")
+    wheelhouse = tmp_path / "wheelhouse"
+    wheelhouse.mkdir()
+    cache = EnvironmentCache(
+        _config(tmp_path / "cache", offline=True, wheelhouse=str(wheelhouse)),
+        time_fn=FakeClock(),
+    )
+    with pytest.raises(OfflineMiss):
+        cache.interpreter_for(_resolved(wheel))
+    assert list((Path(cache.cache_root) / "envs").iterdir()) == []
+    assert list((Path(cache.cache_root) / "tmp").iterdir()) == []
+
+
+def test_offline_hit_uses_cache_without_wheelhouse(tmp_path: Path) -> None:
+    wheelhouse = tmp_path / "wheels"
+    wheel = _make_wheel(wheelhouse)
+    clock = FakeClock()
+    cache_root = tmp_path / "cache"
+    resolved = _resolved(wheel)
+    online = EnvironmentCache(_config(cache_root, wheelhouse=str(wheelhouse)), time_fn=clock)
+    interpreter = online.interpreter_for(resolved)
+    offline = EnvironmentCache(_config(cache_root, offline=True), time_fn=clock)
+    assert offline.interpreter_for(resolved) == interpreter
+
+
+def test_atomic_failure_leaves_no_partial_entry(tmp_path: Path) -> None:
+    wheelhouse = tmp_path / "wheels"
+    wheel = _make_wheel(wheelhouse)
+    bad_wheel = ResolvedWheel(
+        name=wheel.name,
+        version=wheel.version,
+        filename=wheel.filename,
+        sha256="0" * 64,
+        size=wheel.size,
+    )
+    cache = EnvironmentCache(
+        _config(tmp_path / "cache", wheelhouse=str(wheelhouse)), time_fn=FakeClock()
+    )
+    with pytest.raises(DependencyError) as excinfo:
+        cache.interpreter_for(_resolved(bad_wheel))
+    assert excinfo.value.reason == "wheel-hash-mismatch"
+    assert list((Path(cache.cache_root) / "envs").iterdir()) == []
+    assert list((Path(cache.cache_root) / "tmp").iterdir()) == []
+
+    other_root = tmp_path / "cache2"
+    missing = ResolvedWheel(
+        name="second",
+        version="1.0.0",
+        filename="second-1.0.0-py3-none-any.whl",
+        sha256="",
+        size=0,
+    )
+    cache2 = EnvironmentCache(_config(other_root, wheelhouse=str(wheelhouse)), time_fn=FakeClock())
+    with pytest.raises(DependencyError) as excinfo2:
+        cache2.interpreter_for(_resolved(wheel, missing))
+    assert excinfo2.value.reason == "wheel-missing"
+    assert list((Path(cache2.cache_root) / "envs").iterdir()) == []
+    assert list((Path(cache2.cache_root) / "tmp").iterdir()) == []
+
+
+def test_budget_package_count(tmp_path: Path) -> None:
+    wheelhouse = tmp_path / "wheels"
+    first = _make_wheel(wheelhouse, name="first")
+    second = _make_wheel(wheelhouse, name="second")
+    cache = EnvironmentCache(
+        _config(tmp_path / "cache", wheelhouse=str(wheelhouse), budgets=Budgets(max_packages=1)),
+        time_fn=FakeClock(),
+    )
+    with pytest.raises(BudgetExceeded):
+        cache.interpreter_for(_resolved(first, second))
+    assert list((Path(cache.cache_root) / "envs").iterdir()) == []
+
+
+def test_budget_unpacked_size(tmp_path: Path) -> None:
+    wheelhouse = tmp_path / "wheels"
+    wheel = _make_wheel(wheelhouse)
+    cache = EnvironmentCache(
+        _config(
+            tmp_path / "cache",
+            wheelhouse=str(wheelhouse),
+            budgets=Budgets(max_unpacked_bytes=1),
+        ),
+        time_fn=FakeClock(),
+    )
+    with pytest.raises(BudgetExceeded):
+        cache.interpreter_for(_resolved(wheel))
+    assert list((Path(cache.cache_root) / "envs").iterdir()) == []
+    assert list((Path(cache.cache_root) / "tmp").iterdir()) == []
+
+
+def test_budget_timeout_with_slow_installer(tmp_path: Path) -> None:
+    def slow_runner(argv: list[str], *, timeout: float = 0.0) -> subprocess.CompletedProcess[str]:
+        if "pip" in argv and "install" in argv:
+            time.sleep(0.15)
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+
+    wheelhouse = tmp_path / "wheels"
+    wheel = _make_wheel(wheelhouse)
+    cache = EnvironmentCache(
+        _config(
+            tmp_path / "cache",
+            wheelhouse=str(wheelhouse),
+            budgets=Budgets(install_timeout=0.05),
+        ),
+        time_fn=FakeClock(),
+        command_runner=slow_runner,
+    )
+    with pytest.raises(BudgetExceeded):
+        cache.interpreter_for(_resolved(wheel))
+    assert list((Path(cache.cache_root) / "envs").iterdir()) == []
+    assert list((Path(cache.cache_root) / "tmp").iterdir()) == []
+
+
+def test_unzip_fallback_when_pip_is_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(EnvironmentCache, "_venv_has_pip", lambda self, interpreter: False)
+    wheelhouse = tmp_path / "wheels"
+    wheel = _make_wheel(wheelhouse)
+    cache = EnvironmentCache(
+        _config(tmp_path / "cache", wheelhouse=str(wheelhouse)), time_fn=FakeClock()
+    )
+    interpreter = cache.interpreter_for(_resolved(wheel))
+    proc = subprocess.run(
+        [interpreter, "-c", "import mymod; print(mymod.X)"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.stdout.strip() == "42"
+
+
+def test_ttl_entry_idle_expiry(tmp_path: Path) -> None:
+    wheelhouse = tmp_path / "wheels"
+    wheel = _make_wheel(wheelhouse)
+    clock = FakeClock()
+    cache = EnvironmentCache(
+        _config(tmp_path / "cache", wheelhouse=str(wheelhouse)), time_fn=clock
+    )
+    interpreter = cache.interpreter_for(_resolved(wheel))
+    clock.advance(23 * 3600)
+    assert cache.sweep(force=True) == 0
+    assert os.path.isfile(interpreter)
+    clock.advance(2 * 3600)
+    assert cache.sweep(force=True) == 1
+    assert not os.path.exists(interpreter)
+
+
+def test_ttl_total_cache_expiry_even_when_recently_used(tmp_path: Path) -> None:
+    wheelhouse = tmp_path / "wheels"
+    wheel = _make_wheel(wheelhouse)
+    clock = FakeClock()
+    resolved = _resolved(wheel)
+    cache = EnvironmentCache(
+        _config(
+            tmp_path / "cache",
+            wheelhouse=str(wheelhouse),
+            entry_idle_ttl=10 * 24 * 3600,
+            cache_ttl=7 * 24 * 3600,
+        ),
+        time_fn=clock,
+    )
+    interpreter = cache.interpreter_for(resolved)
+    clock.advance(6 * 24 * 3600)
+    assert cache.interpreter_for(resolved) == interpreter
+    clock.advance(23 * 3600)
+    assert cache.sweep(force=True) == 0
+    assert os.path.isfile(interpreter)
+    clock.advance(2 * 3600)
+    assert cache.sweep(force=True) == 1
+    assert not os.path.exists(interpreter)
+
+
+def test_ttl_intersection_between_two_clocks(tmp_path: Path) -> None:
+    wheelhouse = tmp_path / "wheels"
+    wheel_a = _make_wheel(wheelhouse, name="mymod", version="1.0.0")
+    clock = FakeClock()
+    cache = EnvironmentCache(
+        _config(tmp_path / "cache", wheelhouse=str(wheelhouse)), time_fn=clock
+    )
+    envs = Path(cache.cache_root) / "envs"
+    cache.interpreter_for(_resolved(wheel_a))
+    key_a = os.listdir(envs)[0]
+    clock.advance(12 * 3600)
+    wheel_b = _make_wheel(wheelhouse, name="mymod", version="2.0.0")
+    cache.interpreter_for(_resolved(wheel_b))
+    key_b = (set(os.listdir(envs)) - {key_a}).pop()
+    clock.advance(14 * 3600)
+    assert cache.sweep(force=True) == 1
+    assert not (envs / key_a).exists()
+    assert (envs / key_b).exists()
+
+
+def test_sweep_is_throttled_and_force_overrides(tmp_path: Path) -> None:
+    wheelhouse = tmp_path / "wheels"
+    wheel = _make_wheel(wheelhouse)
+    clock = FakeClock()
+    cache = EnvironmentCache(
+        _config(
+            tmp_path / "cache",
+            wheelhouse=str(wheelhouse),
+            entry_idle_ttl=3600,
+            sweep_interval=100 * 3600,
+        ),
+        time_fn=clock,
+    )
+    interpreter = cache.interpreter_for(_resolved(wheel))
+    clock.advance(2 * 3600)
+    assert cache.sweep() == 0
+    assert os.path.isfile(interpreter)
+    assert cache.sweep(force=True) == 1
+    assert not os.path.exists(interpreter)
+
+
+def test_constructor_sweeps_expired_entries(tmp_path: Path) -> None:
+    wheelhouse = tmp_path / "wheels"
+    wheel = _make_wheel(wheelhouse)
+    clock = FakeClock()
+    cache_root = tmp_path / "cache"
+    first = EnvironmentCache(_config(cache_root, wheelhouse=str(wheelhouse)), time_fn=clock)
+    first.interpreter_for(_resolved(wheel))
+    envs = Path(first.cache_root) / "envs"
+    assert len(list(envs.iterdir())) == 1
+    clock.advance(8 * 24 * 3600)
+    second = EnvironmentCache(_config(cache_root, wheelhouse=str(wheelhouse)), time_fn=clock)
+    assert list((Path(second.cache_root) / "envs").iterdir()) == []
+
+
+def test_size_cap_evicts_oldest_first(tmp_path: Path) -> None:
+    wheelhouse = tmp_path / "wheels"
+    wheel_a = _make_wheel(wheelhouse, name="mymod", version="1.0.0")
+    wheel_b = _make_wheel(wheelhouse, name="mymod", version="2.0.0")
+    clock = FakeClock()
+    cache_root = tmp_path / "cache"
+    cache = EnvironmentCache(_config(cache_root, wheelhouse=str(wheelhouse)), time_fn=clock)
+    envs = Path(cache.cache_root) / "envs"
+    cache.interpreter_for(_resolved(wheel_a))
+    key_a = os.listdir(envs)[0]
+    clock.advance(60)
+    cache.interpreter_for(_resolved(wheel_b))
+    key_b = (set(os.listdir(envs)) - {key_a}).pop()
+    size_a = _tree_size(envs / key_a)
+    size_b = _tree_size(envs / key_b)
+    assert size_a > 1
+    assert size_b > 1
+    total = size_a + size_b
+    clock.advance(3600)
+    EnvironmentCache(
+        _config(cache_root, wheelhouse=str(wheelhouse), cache_max_bytes=total - 1),
+        time_fn=clock,
+    )
+    assert not (envs / key_a).exists()
+    assert (envs / key_b).exists()
+
+
+def test_busy_entry_is_not_deleted(tmp_path: Path) -> None:
+    wheelhouse = tmp_path / "wheels"
+    wheel = _make_wheel(wheelhouse)
+    clock = FakeClock()
+    cache = EnvironmentCache(
+        _config(tmp_path / "cache", wheelhouse=str(wheelhouse)), time_fn=clock
+    )
+    cache.interpreter_for(_resolved(wheel))
+    envs = Path(cache.cache_root) / "envs"
+    key = os.listdir(envs)[0]
+    clock.advance(8 * 24 * 3600)
+    lock_path = Path(cache.cache_root) / "locks" / f"{key}.lock"
+    lock_path.write_text(
+        json.dumps({"pid": os.getpid(), "time": clock.now, "token": "active"}),
+        encoding="utf-8",
+    )
+    assert cache.sweep(force=True) == 0
+    assert (envs / key).exists()
+    lock_path.unlink()
+    assert cache.sweep(force=True) == 1
+    assert not (envs / key).exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX owner/mode checks")
+def test_permission_refusal_world_writable_root(tmp_path: Path) -> None:
+    root = tmp_path / "world"
+    root.mkdir()
+    root.chmod(0o777)
+    with pytest.raises(DependencyError) as excinfo:
+        EnvironmentCache(_config(root), time_fn=FakeClock())
+    assert excinfo.value.reason == "cache-root-permissions"
+
+    group = tmp_path / "group"
+    group.mkdir()
+    group.chmod(0o775)
+    with pytest.raises(DependencyError) as excinfo2:
+        EnvironmentCache(_config(group), time_fn=FakeClock())
+    assert excinfo2.value.reason == "cache-root-permissions"
+
+
+def test_concurrent_provisioning_builds_once(tmp_path: Path) -> None:
+    class _CountingSource:
+        def __init__(self, source_dir: Path) -> None:
+            self._source_dir = source_dir
+            self._lock = threading.Lock()
+            self.calls = 0
+
+        def fetch(self, wheel: ResolvedWheel, dest_dir: str) -> str:
+            with self._lock:
+                self.calls += 1
+            os.makedirs(dest_dir, exist_ok=True)
+            destination = os.path.join(dest_dir, wheel.filename)
+            shutil.copyfile(self._source_dir / wheel.filename, destination)
+            return destination
+
+    wheelhouse = tmp_path / "wheels"
+    wheel = _make_wheel(wheelhouse)
+    source = _CountingSource(wheelhouse)
+    cache = EnvironmentCache(
+        _config(tmp_path / "cache", wheelhouse=str(wheelhouse)),
+        time_fn=FakeClock(),
+        wheel_source=source,
+    )
+    resolved = _resolved(wheel)
+    barrier = threading.Barrier(2)
+    results: list[str | None] = [None, None]
+    errors: list[BaseException] = []
+
+    def worker(index: int) -> None:
+        barrier.wait()
+        try:
+            results[index] = cache.interpreter_for(resolved)
+        except BaseException as exc:  # noqa: BLE001 - surfaced in the assertion below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(index,)) for index in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=120)
+    assert all(not thread.is_alive() for thread in threads)
+    assert errors == []
+    assert results[0] is not None
+    assert results[0] == results[1]
+    assert source.calls == 1
+    assert len(list((Path(cache.cache_root) / "envs").iterdir())) == 1
