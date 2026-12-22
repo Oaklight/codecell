@@ -18,9 +18,14 @@ Design
       <root>/tmp/build-*/              # temporary wheel download area
       <root>/last_sweep                # throttle timestamp for ``sweep()``
 
-  ``<key>`` is the SHA-256 of the JSON-encoded key inputs: implementation,
-  Python version, platform tag, ``ResolvedSet.spec_hash()`` and
-  ``wheel_digests`` (a digest over the sorted wheel digests).
+  ``<key>`` is the first 24 hex characters of the SHA-256 of the
+  JSON-encoded key inputs; the manifest stores the full 64-character digest.
+  Key inputs are derived from the running interpreter (``format_version``,
+  implementation, Python version, platform tag, ABI and libc tags, pip
+  version) plus ``ResolvedSet.spec_hash()`` and ``wheel_digests`` (a digest
+  over the sorted wheel digests).  A resolved set whose implementation,
+  Python major.minor or platform does not match the running interpreter is
+  rejected (``interpreter-mismatch``).
 
 * ``manifest.json`` (``ENTRY_MANIFEST_NAME``) is written last in the entry
   directory and then the ``building`` marker is removed atomically (publish).
@@ -37,10 +42,15 @@ Design
         "version": 1,
         "key": "<sha256 hex>",
         "key_inputs": {
+          "format_version": 2,
           "implementation": "cpython",
           "python": "3.12.3",
-          "platform": "manylinux_2_17_x86_64",
-          "spec_hash": "<sha256 hex>"
+          "platform": "linux_x86_64",
+          "abi": "cpython-312-x86_64-linux-gnu",
+          "libc": "glibc 2.39",
+          "pip_version": "24.0",
+          "spec_hash": "<sha256 hex>",
+          "wheel_digests": "<sha256 hex>"
         },
         "created": 1700000000.0,
         "last_used": 1700000100.0,
@@ -58,15 +68,22 @@ Design
   Every file below the entry except ``manifest.json`` and the root
   ``building`` marker is listed, sorted by POSIX-style relative path.  A POSIX
   symlink is listed with the SHA-256 and length of its target text and an
-  extra ``"symlink"`` field.  Module #47 verifies this list.
+  extra ``"symlink"`` field that contains the relative target when it stays
+  inside the entry, or ``"external"`` for absolute/escaping targets (never
+  the raw absolute path).  Non-finite timestamps invalidate an entry.
+  Module #47 verifies this list.
 
 * TTL sweep uses two clocks and the intersection rule: an entry survives only
   while ``now - last_used <= entry_idle_ttl`` **and**
   ``now - created <= cache_ttl``.  Expired entries are removed first, then the
-  oldest entries (by ``last_used``) until the whole cache is under
-  ``cache_max_bytes``.  Entries whose lock file is held by an active run are
-  never deleted.  ``sweep()`` runs at construction and before provisioning,
-  throttled by ``last_sweep`` to at most once per ``sweep_interval`` seconds.
+  oldest entries (by ``last_used``) until the whole cache (including
+  ``<root>/tmp``) is under ``cache_max_bytes``.  Entries whose lock file is
+  held by an active run are never deleted.  ``sweep()`` also collects aged
+  orphan ``tmp/build-*`` trees (under that key's lock when named), stale
+  ``.sweep-*.tmp`` files and stale ``locks/*.lock`` files, runs at construction
+  and before provisioning, and is throttled by ``last_sweep`` to at most once
+  per ``sweep_interval`` seconds (a future-dated timestamp is treated as due).
+  Timestamp-write failures warn with ``RuntimeWarning`` instead of failing.
 
 * Leases protect a provisioned entry while user code runs: the per-key lock
   is released before user code executes, so ``lease_for(resolved)`` returns a
@@ -83,17 +100,28 @@ Design
 
 * Offline mode uses only cached entries or wheels present in
   ``config.wheelhouse``; a miss raises :class:`OfflineMiss` before any wheel
-  source or network operation.  Wheel fetching goes through the injectable
-  :class:`WheelSource` protocol.  The default source is a local wheelhouse;
-  the networked source is wired in the integration step.
+  source or network operation.  An injected ``wheel_source`` is ignored in
+  offline mode.  Wheel fetching goes through the injectable
+  :class:`WheelSource` protocol, whose ``fetch(wheel, dest_dir, *,
+  timeout=None, max_bytes=None)`` receives the remaining build time and
+  download-byte budget and enforces them while copying.  The default source
+  is a local wheelhouse; the networked source is wired in the integration
+  step.
 
 * Installs never touch the host interpreter and never run package code:
   wheels are downloaded/copied first, every wheel must declare a valid
   64-character lowercase hex ``sha256`` (empty raises ``no_digest``, malformed
-  raises ``bad_digest``), the fetched file's SHA-256 is verified, and pip runs
-  inside the venv with ``--isolated --no-index --no-deps --only-binary=:all:``
-  and a timeout from ``Budgets.install_timeout``.  If pip is absent the wheels
-  are unpacked into the venv's site-packages with strict checks: member names
+  raises ``bad_digest``), the fetched file's SHA-256 is verified, and one
+  wall-clock deadline from ``Budgets.install_timeout`` covers fetch, venv
+  creation, pip probe, pip install and unzip fallback.  Subprocesses run with
+  ``-I``, ``cwd`` set to the build staging directory and a scrubbed minimal
+  environment (no ``PYTHONPATH``/``PYTHONSTARTUP``/``PYTHONHOME``/
+  ``VIRTUAL_ENV``/``PIP_*``).  pip runs inside the venv with ``--isolated
+  --no-index --no-deps --only-binary=:all:``.  A pip probe failure other than
+  "no module named pip" raises ``pip-probe-failed`` instead of silently
+  falling back.  If pip is absent the wheels are unpacked into the venv's
+  site-packages with strict checks: wheel tags must match the running
+  interpreter, ``Root-Is-Purelib`` selects purelib or platlib, member names
   must be relative, have no ``..``, drive letter, backslash or NUL, use only
   the purelib/platlib/scripts/data/headers ``.data`` schemes, and must not
   collide with ``pyvenv.cfg`` or ``bin/python*``/``Scripts/python*``.  Symlink
@@ -104,32 +132,46 @@ Design
   (``O_CREAT|O_EXCL`` elsewhere).  Member count (``max_zip_members``, default
   20000), total unpacked bytes and per-member compression ratio
   (``max_compression_ratio``, default 200) are capped.  The fallback also
-  rewrites ``#!python`` shebangs in ``.data/scripts`` and generates
-  ``console_scripts`` launchers from ``entry_points.txt`` using the final
-  interpreter path.
+  rewrites ``#!python`` shebangs in ``.data/scripts``, generates
+  ``console_scripts`` launchers only for dist-info directories extracted by
+  this install (refusing duplicate script names), and writes ``INSTALLER``
+  and ``RECORD``.  Extracted ``.pth`` files are executed by Python's ``site``
+  module at interpreter startup (including ``import`` lines), so unzip
+  fallback wheels are trusted exactly like pip-installed wheels.
 
 * Platform notes: only Linux is verified during development.  Windows uses
   ``Scripts/python.exe`` and skips the POSIX owner/mode checks (group/world
   writability is not meaningful there); macOS uses ``bin/python`` and the
   same POSIX checks as Linux.  Locking is an ``O_CREAT|O_EXCL`` file with a
-  stale-lock timeout, not ``fcntl``, so it behaves the same on all platforms.
+  stale-lock timeout, not ``fcntl``, so it behaves the same on all platforms;
+  held locks refresh their mtime via a heartbeat thread, stale locks are
+  broken with an atomic rename, and same-host pid liveness is checked before
+  breaking.
 """
 
 from __future__ import annotations
 
+import base64
 import contextlib
+import csv
 import hashlib
+import hmac
+import io
 import json
+import math
 import os
+import platform
 import shutil
 import socket
 import stat
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import threading
 import time
 import uuid
+import warnings
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Protocol
@@ -148,6 +190,8 @@ from ._deps_types import (
 ENTRY_MANIFEST_NAME = "manifest.json"
 
 _MANIFEST_VERSION = 1
+_KEY_FORMAT_VERSION = 2
+_CACHE_KEY_HEX = 24
 _ENVS_DIR = "envs"
 _TMP_DIR = "tmp"
 _LOCKS_DIR = "locks"
@@ -155,15 +199,40 @@ _VENV_DIR = "venv"
 _INUSE_DIR = "inuse"
 _BUILDING_MARKER = "building"
 _LAST_SWEEP_FILE = "last_sweep"
+_INSTALLER_NAME = "codecell"
 _LOCK_POLL_SECONDS = 0.05
 _HASH_CHUNK = 65536
+_SUBPROCESS_ENV_KEYS = (
+    "PATH",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "HOME",
+    "USERPROFILE",
+)
 
 
 class WheelSource(Protocol):
     """Source of concrete wheel files for a resolved dependency set."""
 
-    def fetch(self, wheel: ResolvedWheel, dest_dir: str) -> str:
-        """Put *wheel* into *dest_dir* and return the local wheel path."""
+    def fetch(
+        self,
+        wheel: ResolvedWheel,
+        dest_dir: str,
+        *,
+        timeout: float | None = None,
+        max_bytes: int | None = None,
+    ) -> str:
+        """Put *wheel* into *dest_dir* and return the local wheel path.
+
+        ``timeout`` is the remaining wall-clock budget and ``max_bytes`` the
+        remaining download-byte budget for this fetch.  Implementations should
+        enforce both while copying; callers enforce them again afterwards.
+        """
         ...
 
 
@@ -196,7 +265,11 @@ def default_cache_root(
 
 
 def _default_command_runner(
-    argv: Sequence[str], *, timeout: float
+    argv: Sequence[str],
+    *,
+    timeout: float,
+    env: Mapping[str, str] | None = None,
+    cwd: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         list(argv),
@@ -204,7 +277,16 @@ def _default_command_runner(
         text=True,
         timeout=timeout,
         check=False,
+        env=None if env is None else dict(env),
+        cwd=cwd,
     )
+
+
+def _clean_subprocess_env() -> dict[str, str]:
+    """Return a minimal environment without Python or pip override variables."""
+    env = {key: os.environ[key] for key in _SUBPROCESS_ENV_KEYS if key in os.environ}
+    env.setdefault("PATH", os.defpath)
+    return env
 
 
 class _WheelhouseSource:
@@ -214,7 +296,14 @@ class _WheelhouseSource:
         self._wheelhouse = wheelhouse
         self._offline = offline
 
-    def fetch(self, wheel: ResolvedWheel, dest_dir: str) -> str:
+    def fetch(
+        self,
+        wheel: ResolvedWheel,
+        dest_dir: str,
+        *,
+        timeout: float | None = None,
+        max_bytes: int | None = None,
+    ) -> str:
         if not self._wheelhouse:
             raise DependencyError(
                 "no wheel source configured: set config.wheelhouse for a local wheelhouse "
@@ -230,6 +319,12 @@ class _WheelhouseSource:
                 package=wheel.name,
                 reason="invalid-wheel-filename",
             )
+        if max_bytes is not None and max_bytes < 0:
+            raise BudgetExceeded(
+                "wheel download byte budget is exhausted",
+                package=wheel.name,
+                reason="download-size",
+            )
         source = os.path.join(self._wheelhouse, filename)
         if not os.path.isfile(source):
             message = f"wheel {filename} is not available in the local wheelhouse"
@@ -238,12 +333,39 @@ class _WheelhouseSource:
             raise DependencyError(message, package=wheel.name, reason="wheel-missing")
         os.makedirs(dest_dir, mode=0o700, exist_ok=True)
         destination = os.path.join(dest_dir, filename)
-        shutil.copyfile(source, destination)
+        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+        written = 0
+        try:
+            with open(source, "rb") as incoming, open(destination, "wb") as outgoing:
+                while chunk := incoming.read(_HASH_CHUNK):
+                    if deadline is not None and time.monotonic() > deadline:
+                        raise BudgetExceeded(
+                            f"copying wheel {filename} timed out",
+                            package=wheel.name,
+                            reason="timeout",
+                        )
+                    written += len(chunk)
+                    if max_bytes is not None and written > max_bytes:
+                        raise BudgetExceeded(
+                            f"wheel {filename} exceeds the remaining download byte budget",
+                            package=wheel.name,
+                            reason="download-size",
+                        )
+                    outgoing.write(chunk)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(destination)
+            raise
         return destination
 
 
 class _CacheLock:
-    """Advisory per-key lock backed by an ``O_CREAT|O_EXCL`` lock file."""
+    """Advisory per-key lock backed by an ``O_CREAT|O_EXCL`` lock file.
+
+    A held lock refreshes its file mtime from a daemon heartbeat thread so a
+    long build does not look stale.  Stale locks are broken with an atomic
+    rename; a lock owned by a live process on the same host is never broken.
+    """
 
     def __init__(self, path: str, *, time_fn: TimeFn, stale_seconds: float) -> None:
         self._path = path
@@ -251,23 +373,125 @@ class _CacheLock:
         self._stale_seconds = stale_seconds
         self._token = uuid.uuid4().hex
         self._held = False
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._heartbeat_interval = max(0.05, min(stale_seconds / 4.0, 30.0))
 
     def _payload(self) -> bytes:
-        data = {"pid": os.getpid(), "time": self._time_fn(), "token": self._token}
+        data = {
+            "pid": os.getpid(),
+            "host": _hostname(),
+            "time": self._time_fn(),
+            "token": self._token,
+        }
         return json.dumps(data, separators=(",", ":")).encode("utf-8")
 
-    def _raw_is_stale(self, raw: bytes) -> bool:
-        try:
-            data = json.loads(raw.decode("utf-8"))
-            timestamp = float(data["time"])
-            return (self._time_fn() - timestamp) > self._stale_seconds
-        except (ValueError, KeyError, TypeError, UnicodeDecodeError):
-            pass
+    def _mtime_is_fresh(self) -> bool:
         try:
             mtime = os.stat(self._path).st_mtime
         except OSError:
             return False
-        return (time.time() - mtime) > self._stale_seconds
+        age = self._time_fn() - mtime
+        return 0.0 <= age <= self._stale_seconds
+
+    def _raw_is_stale(self, raw: bytes) -> bool:
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (ValueError, TypeError, UnicodeDecodeError):
+            data = None
+        if isinstance(data, dict):
+            timestamp = data.get("time")
+            if (
+                isinstance(timestamp, (int, float))
+                and not isinstance(timestamp, bool)
+                and math.isfinite(float(timestamp))
+            ):
+                if (self._time_fn() - float(timestamp)) <= self._stale_seconds:
+                    return False
+                if self._mtime_is_fresh():
+                    return False
+                host = data.get("host")
+                pid = data.get("pid")
+                if (
+                    isinstance(host, str)
+                    and host == _hostname()
+                    and isinstance(pid, int)
+                    and not isinstance(pid, bool)
+                ):
+                    alive = _pid_is_alive(pid)
+                    if alive is True:
+                        return False
+                    if alive is False:
+                        return True
+                return True
+        try:
+            mtime = os.stat(self._path).st_mtime
+        except OSError:
+            return False
+        return (self._time_fn() - mtime) > self._stale_seconds
+
+    def _break_stale(self, raw: bytes) -> bool:
+        tombstone = f"{self._path}.stale-{os.getpid()}-{uuid.uuid4().hex}"
+        try:
+            os.rename(self._path, tombstone)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        try:
+            moved = _read_bytes(tombstone)
+        except OSError:
+            moved = None
+        if moved == raw:
+            with contextlib.suppress(OSError):
+                os.unlink(tombstone)
+            return True
+        try:
+            if not os.path.lexists(self._path):
+                os.rename(tombstone, self._path)
+                return False
+        except OSError:
+            pass
+        with contextlib.suppress(OSError):
+            os.unlink(tombstone)
+        return False
+
+    def is_stale(self) -> bool:
+        """Return whether the lock file currently at ``path`` looks stale."""
+        try:
+            raw = _read_bytes(self._path)
+        except OSError:
+            return False
+        return self._raw_is_stale(raw)
+
+    def break_stale(self) -> bool:
+        """Atomically break a stale lock file if it is still stale."""
+        try:
+            raw = _read_bytes(self._path)
+        except OSError:
+            return False
+        if not self._raw_is_stale(raw):
+            return False
+        return self._break_stale(raw)
+
+    def _start_heartbeat(self) -> None:
+        thread = threading.Thread(
+            target=self._heartbeat,
+            name=f"codecell-lock-{self._token[:8]}",
+            daemon=True,
+        )
+        self._thread = thread
+        thread.start()
+
+    def _heartbeat(self) -> None:
+        while not self._stop.wait(self._heartbeat_interval):
+            try:
+                data = json.loads(_read_bytes(self._path).decode("utf-8"))
+                if not isinstance(data, dict) or data.get("token") != self._token:
+                    return
+                os.utime(self._path, None)
+            except (OSError, ValueError, UnicodeDecodeError):
+                return
 
     def acquire(self, wait_timeout: float) -> bool:
         """Acquire the lock, waiting up to *wait_timeout* real seconds."""
@@ -283,15 +507,12 @@ class _CacheLock:
                 except OSError:
                     raw = b""
                 if self._raw_is_stale(raw):
-                    removed = False
-                    try:
-                        if _read_bytes(self._path) == raw:
-                            os.unlink(self._path)
-                            removed = True
-                    except OSError:
-                        pass
-                    if not removed and time.monotonic() > deadline:
+                    if self._break_stale(raw):
+                        continue
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
                         return False
+                    time.sleep(min(_LOCK_POLL_SECONDS, remaining))
                     continue
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -303,19 +524,34 @@ class _CacheLock:
                     f"cannot create cache lock {self._path}: {exc}",
                     reason="cache-lock-error",
                 ) from exc
+            ok = False
             try:
                 if os.name == "posix":
                     os.fchmod(fd, 0o600)
                 os.write(fd, self._payload())
+                ok = True
+            except OSError as exc:
+                raise DependencyError(
+                    f"cannot write cache lock {self._path}: {exc}",
+                    reason="cache-lock-error",
+                ) from exc
             finally:
                 os.close(fd)
+                if not ok:
+                    with contextlib.suppress(OSError):
+                        os.unlink(self._path)
             self._held = True
+            self._start_heartbeat()
             return True
 
     def release(self) -> None:
         if not self._held:
             return
         self._held = False
+        self._stop.set()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
         try:
             data = json.loads(_read_bytes(self._path).decode("utf-8"))
         except (OSError, ValueError, UnicodeDecodeError):
@@ -410,14 +646,63 @@ def _wheel_digests(resolved: ResolvedSet) -> str:
     return digest.hexdigest()
 
 
-def _key_inputs(resolved: ResolvedSet) -> dict[str, str]:
+def _normalise_platform_tag(value: str) -> str:
+    return value.replace("-", "_").lower()
+
+
+def _pip_version() -> str:
+    try:
+        import importlib.metadata
+
+        return importlib.metadata.version("pip")
+    except Exception:  # noqa: BLE001 - metadata is best-effort
+        try:
+            import ensurepip
+
+            return str(ensurepip.version())
+        except Exception:  # noqa: BLE001 - ensurepip can be unavailable
+            return "unknown"
+
+
+def _runtime_key_inputs() -> dict[str, object]:
+    """Return cache-key facts read from the running interpreter."""
     return {
-        "implementation": resolved.implementation,
-        "python": resolved.python,
-        "platform": resolved.platform,
-        "spec_hash": resolved.spec_hash(),
-        "wheel_digests": _wheel_digests(resolved),
+        "format_version": _KEY_FORMAT_VERSION,
+        "implementation": sys.implementation.name.lower(),
+        "python": platform.python_version(),
+        "platform": _normalise_platform_tag(sysconfig.get_platform()),
+        "abi": str(sysconfig.get_config_var("SOABI") or sys.implementation.cache_tag or ""),
+        "libc": " ".join(part for part in platform.libc_ver() if part),
+        "pip_version": _pip_version(),
     }
+
+
+def _resolved_matches_runtime(resolved: ResolvedSet) -> bool:
+    if resolved.implementation.lower() != sys.implementation.name.lower():
+        return False
+    pieces = resolved.python.split(".")
+    if (
+        len(pieces) < 2
+        or any(not part.isdigit() for part in pieces[:2])
+        or (int(pieces[0]), int(pieces[1])) != tuple(sys.version_info[:2])
+    ):
+        return False
+    return _normalise_platform_tag(resolved.platform) == _normalise_platform_tag(
+        sysconfig.get_platform()
+    )
+
+
+def _key_inputs(resolved: ResolvedSet) -> dict[str, object]:
+    if not _resolved_matches_runtime(resolved):
+        raise DependencyError(
+            "resolved wheel set does not match the running interpreter "
+            f"({resolved.implementation} {resolved.python} {resolved.platform})",
+            reason="interpreter-mismatch",
+        )
+    inputs = _runtime_key_inputs()
+    inputs["spec_hash"] = resolved.spec_hash()
+    inputs["wheel_digests"] = _wheel_digests(resolved)
+    return inputs
 
 
 def _validate_wheel_digest(wheel: ResolvedWheel) -> str:
@@ -472,11 +757,15 @@ def _validate_wheelhouse(path: str) -> None:
             )
 
 
-def _cache_key(inputs: Mapping[str, str]) -> str:
+def _cache_key_hash(inputs: Mapping[str, object]) -> str:
     blob = json.dumps(inputs, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
         "utf-8"
     )
     return hashlib.sha256(blob).hexdigest()
+
+
+def _cache_key(inputs: Mapping[str, object]) -> str:
+    return _cache_key_hash(inputs)[:_CACHE_KEY_HEX]
 
 
 def _building_marker_path(entry_dir: str) -> str:
@@ -499,7 +788,11 @@ def _building_age(entry_dir: str, now: float) -> float | None:
             with open(path, encoding="utf-8") as handle:
                 data = json.load(handle)
             value = data.get("time") if isinstance(data, dict) else None
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
+            if (
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and math.isfinite(float(value))
+            ):
                 stamp = float(value)
         except (OSError, ValueError):
             stamp = None
@@ -521,7 +814,11 @@ def _read_manifest(entry_dir: str) -> dict[str, Any] | None:
         return None
     for field in ("created", "last_used"):
         value = data.get(field)
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(float(value))
+        ):
             return None
     if not isinstance(data.get("key"), str):
         return None
@@ -530,9 +827,31 @@ def _read_manifest(entry_dir: str) -> dict[str, Any] | None:
     return data
 
 
+def _manifest_matches_key(
+    manifest: Mapping[str, Any] | None, dir_name: str, full_key: str | None = None
+) -> bool:
+    if manifest is None:
+        return False
+    inputs = manifest.get("key_inputs")
+    key = manifest.get("key")
+    if not isinstance(inputs, Mapping) or not isinstance(key, str):
+        return False
+    computed_full = _cache_key_hash(inputs)
+    if computed_full[:_CACHE_KEY_HEX] != dir_name or computed_full != key:
+        return False
+    return full_key is None or key == full_key
+
+
 def _write_manifest(entry_dir: str, data: Mapping[str, Any]) -> None:
     payload = json.dumps(data, sort_keys=True, indent=1).encode("utf-8") + b"\n"
-    fd, tmp_path = tempfile.mkstemp(prefix=".manifest-", suffix=".tmp", dir=entry_dir)
+    tmp_path = ""
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix=".manifest-", suffix=".tmp", dir=entry_dir)
+    except OSError as exc:
+        raise DependencyError(
+            f"cannot create manifest temp file in {entry_dir}: {exc}",
+            reason="manifest-write-failed",
+        ) from exc
     try:
         with os.fdopen(fd, "wb") as handle:
             if os.name == "posix":
@@ -541,6 +860,13 @@ def _write_manifest(entry_dir: str, data: Mapping[str, Any]) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_path, os.path.join(entry_dir, ENTRY_MANIFEST_NAME))
+    except OSError as exc:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        raise DependencyError(
+            f"cannot replace manifest in {entry_dir}: {exc}",
+            reason="manifest-write-failed",
+        ) from exc
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp_path)
@@ -549,20 +875,23 @@ def _write_manifest(entry_dir: str, data: Mapping[str, Any]) -> None:
 
 def _write_timestamp(path: str, value: float) -> None:
     directory = os.path.dirname(path)
+    tmp_path = ""
     try:
         fd, tmp_path = tempfile.mkstemp(prefix=".sweep-", suffix=".tmp", dir=directory)
-    except OSError:
-        return
-    try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             if os.name == "posix":
                 os.fchmod(handle.fileno(), 0o600)
             handle.write(f"{value!r}\n")
         os.replace(tmp_path, path)
-    except OSError:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp_path)
-        raise
+    except OSError as exc:
+        if tmp_path:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+        warnings.warn(
+            f"cannot update sweep timestamp {path}: {exc}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
 
 def _sha256_file(path: str) -> str:
@@ -573,15 +902,28 @@ def _sha256_file(path: str) -> str:
     return digest.hexdigest()
 
 
+def _symlink_target_is_external(root: str, path: str, target: str) -> bool:
+    if os.path.isabs(target):
+        return True
+    joined = os.path.normpath(os.path.join(os.path.dirname(path), target))
+    try:
+        return os.path.commonpath([os.path.realpath(root), os.path.abspath(joined)]) != (
+            os.path.realpath(root)
+        )
+    except ValueError:
+        return True
+
+
 def _symlink_record(root: str, path: str) -> dict[str, Any]:
     target = os.readlink(path)
     raw = os.fsencode(target)
     rel = os.path.relpath(path, root).replace(os.sep, "/")
+    shown = "external" if _symlink_target_is_external(root, path, target) else target
     return {
         "path": rel,
         "sha256": hashlib.sha256(raw).hexdigest(),
         "size": len(raw),
-        "symlink": target,
+        "symlink": shown,
     }
 
 
@@ -615,19 +957,40 @@ def _hash_tree(root: str) -> list[dict[str, Any]]:
 
 
 def _on_rm_error(func: Callable[..., Any], path: str, _exc: Any) -> None:
-    try:
+    with contextlib.suppress(OSError):
         os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
-        func(path)
-    except OSError:
-        pass
+    func(path)
 
 
-def _remove_entry(path: str) -> None:
-    if os.path.islink(path) or os.path.isfile(path):
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(path)
-        return
-    shutil.rmtree(path, onerror=_on_rm_error)
+def _rmtree(path: str) -> None:
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_on_rm_error)
+    else:
+        shutil.rmtree(path, onerror=_on_rm_error)
+
+
+def _remove_entry(path: str) -> bool:
+    """Remove *path*; return False when it was already gone.
+
+    Raises:
+        DependencyError: The removal failed.
+    """
+    try:
+        if os.path.islink(path) or os.path.isfile(path):
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                return False
+            return True
+        if not os.path.lexists(path):
+            return False
+        _rmtree(path)
+        return True
+    except OSError as exc:
+        raise DependencyError(
+            f"cannot remove cache path {path}: {exc}",
+            reason="cache-remove-failed",
+        ) from exc
 
 
 def _dir_size(root: str) -> int:
@@ -674,14 +1037,20 @@ def _check_member_mode(info: zipfile.ZipInfo) -> None:
 
 
 def _member_target(
-    parts: Sequence[str], site_packages: str, scripts_dir: str, venv_dir: str
+    parts: Sequence[str],
+    *,
+    purelib: str,
+    platlib: str,
+    default_base: str,
+    scripts_dir: str,
+    venv_dir: str,
 ) -> tuple[str, bool]:
     if parts[0].endswith(".data") and len(parts) >= 3:
         scheme = parts[1]
         rest = parts[2:]
         bases = {
-            "purelib": site_packages,
-            "platlib": site_packages,
+            "purelib": purelib,
+            "platlib": platlib,
             "scripts": scripts_dir,
             "data": venv_dir,
             "headers": os.path.join(venv_dir, "include"),
@@ -692,7 +1061,7 @@ def _member_target(
                 f"unsupported wheel data scheme {scheme!r}", reason="unsafe-wheel"
             )
         return os.path.join(base, *rest), scheme == "scripts"
-    return os.path.join(site_packages, *parts), False
+    return os.path.join(default_base, *parts), False
 
 
 def _ensure_within(base: str, target: str) -> None:
@@ -740,8 +1109,15 @@ def _make_parent_dirs(venv_dir: str, target: str) -> None:
             try:
                 st = os.lstat(current)
             except FileNotFoundError:
-                with contextlib.suppress(FileExistsError):
+                try:
                     os.mkdir(current, 0o755)
+                except FileExistsError:
+                    pass
+                except OSError as exc:
+                    raise DependencyError(
+                        f"cannot create wheel target directory {current}: {exc}",
+                        reason="unsafe-wheel",
+                    ) from exc
                 try:
                     st = os.lstat(current)
                 except OSError as exc:
@@ -832,8 +1208,9 @@ def _rewrite_script_shebang(path: str, interpreter: str) -> None:
         flags |= getattr(os, "O_NOFOLLOW", 0)
     else:
         flags |= getattr(os, "O_BINARY", 0)
-    out_fd = os.open(tmp_path, flags, 0o755)
+    out_fd = -1
     try:
+        out_fd = os.open(tmp_path, flags, 0o755)
         if os.name == "posix":
             with contextlib.suppress(OSError):
                 os.fchmod(out_fd, 0o755)
@@ -844,6 +1221,16 @@ def _rewrite_script_shebang(path: str, interpreter: str) -> None:
                 source.readline()
                 shutil.copyfileobj(source, dest, _HASH_CHUNK)
         os.replace(tmp_path, path)
+    except OSError as exc:
+        if out_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(out_fd)
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+        raise DependencyError(
+            f"cannot rewrite script shebang {path}: {exc}",
+            reason="script-rewrite-failed",
+        ) from exc
     except BaseException:
         if out_fd >= 0:
             with contextlib.suppress(OSError):
@@ -900,24 +1287,182 @@ def _console_script_body(spec: str) -> str:
     )
 
 
-def _install_console_scripts(
-    venv_dir: str, site_packages: str, scripts_dir: str, interpreter: str
-) -> int:
+def _platform_tag_compatible(tag: str) -> bool:
+    if tag == "any":
+        return True
+    current = _normalise_platform_tag(sysconfig.get_platform())
+    if tag == current:
+        return True
+    if sys.platform.startswith("linux") and "_" in current:
+        arch = current.split("_", 1)[1]
+        if (
+            arch
+            and tag.endswith("_" + arch)
+            and tag.startswith(("manylinux", "musllinux", "linux"))
+        ):
+            return True
+    if sys.platform == "darwin":
+        machine = platform.machine().lower()
+        if machine and tag.startswith("macosx_") and tag.endswith("_" + machine):
+            return True
+    return False
+
+
+def _cpython_abi3_python_tag(py_tag: str, major: int, minor: int) -> bool:
+    prefix = f"cp{major}"
+    if not py_tag.startswith(prefix):
+        return False
+    suffix = py_tag[len(prefix) :]
+    return suffix.isdigit() and len(suffix) in (1, 2) and int(suffix) <= minor
+
+
+def _wheel_tag_compatible(tag: str) -> bool:
+    parts = tag.strip().lower().split("-")
+    if len(parts) != 3 or any(not part for part in parts):
+        return False
+    py_tag, abi_tag, platform_tag = parts
+    if not _platform_tag_compatible(platform_tag):
+        return False
+    implementation = sys.implementation.name.lower()
+    major, minor = sys.version_info[:2]
+    cp_tag = f"cp{major}{minor}"
+    if abi_tag == "abi3":
+        return implementation == "cpython" and _cpython_abi3_python_tag(py_tag, major, minor)
+    if abi_tag != "none" and not (implementation == "cpython" and abi_tag == cp_tag):
+        return False
+    return py_tag in (f"py{major}", f"py{major}{minor}", cp_tag)
+
+
+def _parse_wheel_metadata(data: bytes) -> bool:
+    """Parse WHEEL metadata; return ``Root-Is-Purelib`` or reject the wheel."""
     try:
-        entries = sorted(os.listdir(site_packages))
-    except OSError:
-        return 0
-    written = 0
-    for entry in entries:
-        if not entry.endswith(".dist-info"):
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise DependencyError("wheel WHEEL metadata is not UTF-8", reason="invalid-wheel") from exc
+    root_is_purelib: bool | None = None
+    tags: list[str] = []
+    for line in text.splitlines():
+        if not line.strip():
+            break
+        if line[0] in (" ", "\t"):
             continue
-        ep_path = os.path.join(site_packages, entry, "entry_points.txt")
+        key, sep, value = line.partition(":")
+        if not sep:
+            continue
+        key = key.strip().lower()
+        value = value.strip()
+        if key == "wheel-version":
+            if not value.startswith("1."):
+                raise DependencyError(
+                    f"unsupported wheel metadata version {value!r}", reason="invalid-wheel"
+                )
+        elif key == "root-is-purelib":
+            lowered = value.lower()
+            if lowered == "true":
+                root_is_purelib = True
+            elif lowered == "false":
+                root_is_purelib = False
+            else:
+                raise DependencyError(
+                    f"invalid Root-Is-Purelib value {value!r}", reason="invalid-wheel"
+                )
+        elif key == "tag":
+            tags.append(value)
+    if root_is_purelib is None or not tags:
+        raise DependencyError(
+            "wheel WHEEL metadata lacks Root-Is-Purelib or Tag", reason="invalid-wheel"
+        )
+    if not any(_wheel_tag_compatible(tag) for tag in tags):
+        raise DependencyError(
+            f"wheel tags {', '.join(tags)} do not match the running interpreter",
+            reason="incompatible-wheel",
+        )
+    return root_is_purelib
+
+
+def _read_wheel_metadata_member(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> bytes:
+    limit = 1024 * 1024
+    if info.file_size > limit:
+        raise DependencyError(
+            f"wheel metadata is too large: {info.filename!r}", reason="invalid-wheel"
+        )
+    try:
+        with archive.open(info) as source:
+            data = source.read(limit + 1)
+    except (OSError, zipfile.BadZipFile) as exc:
+        raise DependencyError(
+            f"cannot read wheel metadata {info.filename!r}: {exc}", reason="invalid-wheel"
+        ) from exc
+    if len(data) > limit:
+        raise DependencyError(
+            f"wheel metadata is too large: {info.filename!r}", reason="invalid-wheel"
+        )
+    return data
+
+
+def _record_entry(root_base: str, path: str) -> tuple[str, str, str]:
+    rel = os.path.relpath(path, root_base).replace(os.sep, "/")
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        with open(path, "rb") as handle:
+            while chunk := handle.read(_HASH_CHUNK):
+                digest.update(chunk)
+                size += len(chunk)
+    except OSError as exc:
+        raise DependencyError(
+            f"cannot record installed file {path}: {exc}", reason="wheel-install-failed"
+        ) from exc
+    encoded = base64.urlsafe_b64encode(digest.digest()).rstrip(b"=").decode("ascii")
+    return rel, f"sha256={encoded}", str(size)
+
+
+def _write_installer_and_record(root_base: str, dist_info: str, files: list[str]) -> None:
+    installer_path = os.path.join(root_base, dist_info, "INSTALLER")
+    fd = _open_new_file(installer_path, 0o644)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(f"{_INSTALLER_NAME}\n".encode())
+    files.append(installer_path)
+    record_path = os.path.join(root_base, dist_info, "RECORD")
+    rows = [
+        _record_entry(root_base, path)
+        for path in sorted(
+            files,
+            key=lambda item: os.path.relpath(item, root_base).replace(os.sep, "/"),
+        )
+    ]
+    record_rel = os.path.relpath(record_path, root_base).replace(os.sep, "/")
+    rows.append((record_rel, "", ""))
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerows(rows)
+    fd = _open_new_file(record_path, 0o644)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(buffer.getvalue().encode("utf-8"))
+
+
+def _install_console_scripts(
+    venv_dir: str,
+    scripts_dir: str,
+    interpreter: str,
+    dist_infos: Sequence[tuple[str, str, list[str]]],
+) -> int:
+    written = 0
+    claimed: set[str] = set()
+    for root_base, dist_info, files in dist_infos:
+        ep_path = os.path.join(root_base, dist_info, "entry_points.txt")
         try:
             info = os.lstat(ep_path)
-        except OSError:
+        except FileNotFoundError:
             continue
-        if not stat.S_ISREG(info.st_mode):
-            continue
+        except OSError as exc:
+            raise DependencyError(
+                f"cannot inspect entry_points.txt {ep_path}: {exc}", reason="unsafe-wheel"
+            ) from exc
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise DependencyError(
+                f"entry_points.txt is not a regular file: {ep_path}", reason="unsafe-wheel"
+            )
         if info.st_size > 1024 * 1024:
             raise DependencyError(
                 f"entry_points.txt is too large: {ep_path}", reason="unsafe-wheel"
@@ -935,6 +1480,10 @@ def _install_console_scripts(
                     f"unsafe console script name {name!r}", reason="unsafe-wheel"
                 )
             script_name = name if os.name == "posix" else f"{name}.py"
+            if script_name in claimed:
+                raise DependencyError(
+                    f"duplicate console script name {script_name!r}", reason="unsafe-wheel"
+                )
             path = os.path.join(scripts_dir, script_name)
             _check_wheel_target_name(venv_dir, path)
             _make_parent_dirs(venv_dir, path)
@@ -944,6 +1493,8 @@ def _install_console_scripts(
             fd = _open_new_file(path, mode)
             with os.fdopen(fd, "wb") as handle:
                 handle.write(body.encode("utf-8"))
+            claimed.add(script_name)
+            files.append(path)
             written += 1
     return written
 
@@ -1070,7 +1621,19 @@ class EnvironmentCache:
     """Owns the cache directory and the provisioned environments.
 
     Constructed once with a frozen :class:`DepsConfig`.  There is no
-    method that changes the configuration.
+    method that changes the configuration; ``config`` and ``_config`` are
+    read-only properties.
+
+    Keyword-only test seams (all optional; production callers omit them):
+
+    * ``time_fn``: clock used for timestamps, TTLs, leases and sweeps
+      (default :func:`time.time`).
+    * ``wheel_source``: :class:`WheelSource` replacing the local wheelhouse
+      source (ignored in offline mode, which only reads ``wheelhouse``).
+    * ``command_runner``: subprocess runner ``(argv, *, timeout, env, cwd)``.
+    * ``lock_stale_seconds``, ``lease_heartbeat``,
+      ``lease_stale_seconds``: lock/lease timing overrides.
+    * ``max_zip_members``, ``max_compression_ratio``: unzip fallback limits.
     """
 
     def __init__(
@@ -1088,7 +1651,7 @@ class EnvironmentCache:
     ) -> None:
         if not isinstance(config, DepsConfig):
             raise TypeError("config must be a DepsConfig")
-        self._config = config
+        self._config_value = config
         self._time = time_fn
         self._runner: CommandRunner = command_runner or _default_command_runner
         self._lock_stale_seconds = float(lock_stale_seconds)
@@ -1096,15 +1659,31 @@ class EnvironmentCache:
         self._lease_stale_seconds = float(lease_stale_seconds)
         self._max_zip_members = int(max_zip_members)
         self._max_compression_ratio = float(max_compression_ratio)
-        root = config.cache_dir if config.cache_dir else default_cache_root()
-        self._root = os.path.abspath(os.path.expanduser(root))
-        _prepare_root(self._root)
-        if config.wheelhouse is not None:
-            _validate_wheelhouse(config.wheelhouse)
-        self._wheel_source: WheelSource = wheel_source or _WheelhouseSource(
-            config.wheelhouse, offline=config.offline
-        )
-        self.sweep()
+        try:
+            root = config.cache_dir if config.cache_dir else default_cache_root()
+            self._root = os.path.abspath(os.path.expanduser(root))
+            _prepare_root(self._root)
+            if config.wheelhouse is not None:
+                _validate_wheelhouse(config.wheelhouse)
+            if config.offline:
+                self._wheel_source: WheelSource = _WheelhouseSource(
+                    config.wheelhouse, offline=True
+                )
+            else:
+                self._wheel_source = wheel_source or _WheelhouseSource(
+                    config.wheelhouse, offline=False
+                )
+            self.sweep()
+        except OSError as exc:
+            raise DependencyError(
+                f"cannot initialise dependency cache: {exc}",
+                reason="cache-init-failed",
+            ) from exc
+
+    @property
+    def _config(self) -> DepsConfig:
+        """Read-only deployment config (property, not a writable attribute)."""
+        return self._config_value
 
     @property
     def config(self) -> DepsConfig:
@@ -1133,7 +1712,19 @@ class EnvironmentCache:
         )
 
     def _lock_wait_timeout(self) -> float:
-        return max(self._lock_stale_seconds, self._config.budgets.install_timeout + 60.0)
+        return max(self._lock_stale_seconds, self._config.budgets.install_timeout + 60.0) + 1.0
+
+    def _build_deadline(self) -> float:
+        return time.monotonic() + self._config.budgets.install_timeout
+
+    def _remaining_budget(self, deadline: float, what: str) -> float:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise BudgetExceeded(
+                f"dependency provisioning timed out during {what}",
+                reason="timeout",
+            )
+        return remaining
 
     def _is_expired(self, manifest: Mapping[str, Any], now: float) -> bool:
         created = float(manifest["created"])
@@ -1209,7 +1800,9 @@ class EnvironmentCache:
                 reason="offline-miss",
             )
 
-    def _fetch_wheels(self, resolved: ResolvedSet, wheels_dir: str) -> list[str]:
+    def _fetch_wheels(
+        self, resolved: ResolvedSet, wheels_dir: str, *, deadline: float
+    ) -> list[str]:
         budgets = self._config.budgets
         if len(resolved.wheels) > budgets.max_packages:
             raise BudgetExceeded(
@@ -1221,10 +1814,29 @@ class EnvironmentCache:
         total_download = 0
         for wheel in resolved.wheels:
             expected = _validate_wheel_digest(wheel)
+            remaining_time = self._remaining_budget(deadline, "wheel fetch")
+            remaining_bytes = budgets.max_download_bytes - total_download
+            if remaining_bytes < 0:
+                raise BudgetExceeded(
+                    "wheel download byte budget is exhausted",
+                    package=wheel.name,
+                    reason="download-size",
+                )
             try:
-                fetched = self._wheel_source.fetch(wheel, wheels_dir)
+                fetched = self._wheel_source.fetch(
+                    wheel,
+                    wheels_dir,
+                    timeout=remaining_time,
+                    max_bytes=remaining_bytes,
+                )
             except DependencyError:
                 raise
+            except (subprocess.TimeoutExpired, TimeoutError) as exc:
+                raise BudgetExceeded(
+                    f"wheel fetch for {wheel.filename} timed out",
+                    package=wheel.name,
+                    reason="timeout",
+                ) from exc
             except OSError as exc:
                 raise DependencyError(
                     f"failed to fetch wheel {wheel.filename}: {exc}",
@@ -1245,6 +1857,13 @@ class EnvironmentCache:
                     package=wheel.name,
                     reason="wheel-fetch-failed",
                 ) from exc
+            if size > remaining_bytes:
+                raise BudgetExceeded(
+                    f"wheel {wheel.filename} size {size} exceeds remaining "
+                    f"max_download_bytes {remaining_bytes}",
+                    package=wheel.name,
+                    reason="download-size",
+                )
             total_download += size
             if total_download > budgets.max_download_bytes:
                 raise BudgetExceeded(
@@ -1253,8 +1872,9 @@ class EnvironmentCache:
                     package=wheel.name,
                     reason="download-size",
                 )
+            self._remaining_budget(deadline, "verifying wheel digest")
             actual = _sha256_file(fetched)
-            if actual != expected:
+            if not hmac.compare_digest(actual, expected):
                 raise DependencyError(
                     f"sha256 mismatch for {wheel.filename}: expected {expected}, got {actual}",
                     package=wheel.name,
@@ -1264,19 +1884,34 @@ class EnvironmentCache:
         return paths
 
     def _run(
-        self, argv: Sequence[str], *, timeout: float | None = None
+        self,
+        argv: Sequence[str],
+        *,
+        deadline: float,
+        what: str,
+        cwd: str | None,
     ) -> subprocess.CompletedProcess[str]:
-        limit = self._config.budgets.install_timeout if timeout is None else timeout
+        limit = self._remaining_budget(deadline, what)
         try:
-            return self._runner(list(argv), timeout=limit)
+            return self._runner(
+                list(argv),
+                timeout=limit,
+                env=_clean_subprocess_env(),
+                cwd=cwd,
+            )
         except (subprocess.TimeoutExpired, TimeoutError) as exc:
             raise BudgetExceeded(
-                f"dependency provisioning step timed out after {limit:g}s",
+                f"dependency provisioning timed out during {what}",
                 reason="timeout",
             ) from exc
 
-    def _create_venv(self, venv_dir: str) -> None:
-        proc = self._run([sys.executable, "-m", "venv", venv_dir])
+    def _create_venv(self, venv_dir: str, *, deadline: float, cwd: str | None) -> None:
+        proc = self._run(
+            [sys.executable, "-I", "-m", "venv", venv_dir],
+            deadline=deadline,
+            what="venv creation",
+            cwd=cwd,
+        )
         if proc.returncode == 0:
             return
         output = f"{proc.stdout or ''}\n{proc.stderr or ''}"
@@ -1297,13 +1932,44 @@ class EnvironmentCache:
             reason="venv-creation-failed",
         )
 
-    def _venv_has_pip(self, interpreter: str) -> bool:
-        proc = self._run([interpreter, "-m", "pip", "--version"])
-        return proc.returncode == 0
+    def _venv_has_pip(
+        self,
+        interpreter: str,
+        *,
+        deadline: float | None = None,
+        cwd: str | None = None,
+    ) -> bool:
+        if deadline is None:
+            deadline = self._build_deadline()
+        proc = self._run(
+            [interpreter, "-I", "-m", "pip", "--version"],
+            deadline=deadline,
+            what="pip probe",
+            cwd=cwd,
+        )
+        if proc.returncode == 0:
+            return True
+        output = f"{proc.stdout or ''}\n{proc.stderr or ''}".strip()
+        lowered = output.lower()
+        if "no module named pip" in lowered or "no module named 'pip'" in lowered:
+            return False
+        raise DependencyError(
+            f"pip probe failed (exit {proc.returncode}): {output[-2000:]}",
+            reason="pip-probe-failed",
+        )
 
-    def _pip_install(self, interpreter: str, wheels_dir: str, wheel_paths: Sequence[str]) -> None:
+    def _pip_install(
+        self,
+        interpreter: str,
+        wheels_dir: str,
+        wheel_paths: Sequence[str],
+        *,
+        deadline: float,
+        cwd: str | None,
+    ) -> None:
         argv = [
             interpreter,
+            "-I",
             "-m",
             "pip",
             "--isolated",
@@ -1318,7 +1984,7 @@ class EnvironmentCache:
             "--no-input",
             *wheel_paths,
         ]
-        proc = self._run(argv)
+        proc = self._run(argv, deadline=deadline, what="pip install", cwd=cwd)
         if proc.returncode != 0:
             output = f"{proc.stdout or ''}\n{proc.stderr or ''}".strip()[-2000:]
             raise DependencyError(
@@ -1326,36 +1992,66 @@ class EnvironmentCache:
                 reason="pip-install-failed",
             )
 
-    def _unzip_install(self, venv_dir: str, interpreter: str, wheel_paths: Sequence[str]) -> None:
+    def _unzip_install(
+        self,
+        venv_dir: str,
+        interpreter: str,
+        wheel_paths: Sequence[str],
+        *,
+        deadline: float | None = None,
+        cwd: str | None = None,
+    ) -> None:
+        """Extract wheels directly (pip-free fallback).
+
+        Wheel tags are checked against the running interpreter, ``Root-Is-Purelib``
+        decides purelib versus platlib, and ``INSTALLER``/``RECORD`` are written.
+        Extracted ``.pth`` files are processed by Python's ``site`` module at
+        interpreter startup, including lines that start with ``import``; wheels in
+        this fallback are trusted exactly like pip-installed wheels.
+        """
+        if deadline is None:
+            deadline = self._build_deadline()
         query = (
             "import sysconfig; "
             "print(sysconfig.get_path('purelib')); "
+            "print(sysconfig.get_path('platlib')); "
             "print(sysconfig.get_path('scripts'))"
         )
-        proc = self._run([interpreter, "-c", query])
+        proc = self._run(
+            [interpreter, "-I", "-c", query],
+            deadline=deadline,
+            what="unzip path query",
+            cwd=cwd,
+        )
         if proc.returncode != 0:
             raise DependencyError(
                 f"cannot locate venv site-packages: {(proc.stderr or '').strip()[-1000:]}",
                 reason="unzip-install-failed",
             )
         lines = (proc.stdout or "").splitlines()
-        if len(lines) < 2:
+        if len(lines) < 3:
             raise DependencyError(
                 "cannot locate venv site-packages: unexpected interpreter output",
                 reason="unzip-install-failed",
             )
-        site_packages = lines[0].strip()
-        scripts_dir = lines[1].strip()
-        _ensure_within(venv_dir, site_packages)
+        purelib = lines[0].strip()
+        platlib = lines[1].strip()
+        scripts_dir = lines[2].strip()
+        _ensure_within(venv_dir, purelib)
+        _ensure_within(venv_dir, platlib)
         _ensure_within(venv_dir, scripts_dir)
         limit = self._config.budgets.max_unpacked_bytes
         max_members = self._max_zip_members
         max_ratio = self._max_compression_ratio
         total_written = 0
         member_count = 0
+        dist_infos: list[tuple[str, str, list[str]]] = []
         for wheel_path in wheel_paths:
+            self._remaining_budget(deadline, "unzipping wheels")
             try:
                 with zipfile.ZipFile(wheel_path) as archive:
+                    validated: list[tuple[zipfile.ZipInfo, list[str]]] = []
+                    metadata_candidates: list[tuple[zipfile.ZipInfo, str]] = []
                     for info in archive.infolist():
                         member_count += 1
                         if member_count > max_members:
@@ -1369,8 +2065,51 @@ class EnvironmentCache:
                         if info.is_dir():
                             continue
                         _check_compression_ratio(info, max_ratio)
+                        validated.append((info, parts))
+                        if (
+                            len(parts) == 2
+                            and parts[0].endswith(".dist-info")
+                            and parts[1] == "WHEEL"
+                        ):
+                            metadata_candidates.append((info, parts[0]))
+                    if len(metadata_candidates) != 1:
+                        raise DependencyError(
+                            f"wheel {os.path.basename(wheel_path)} must contain exactly one "
+                            "dist-info WHEEL metadata file",
+                            reason="invalid-wheel",
+                        )
+                    dist_info_names = {
+                        parts[0]
+                        for _info, parts in validated
+                        if len(parts) >= 2 and parts[0].endswith(".dist-info")
+                    }
+                    wheel_info, dist_info = metadata_candidates[0]
+                    if dist_info_names != {dist_info}:
+                        raise DependencyError(
+                            f"wheel {os.path.basename(wheel_path)} contains multiple "
+                            "dist-info directories",
+                            reason="invalid-wheel",
+                        )
+                    metadata = _read_wheel_metadata_member(archive, wheel_info)
+                    root_is_purelib = _parse_wheel_metadata(metadata)
+                    root_base = purelib if root_is_purelib else platlib
+                    _ensure_within(venv_dir, root_base)
+                    files: list[str] = []
+                    for info, parts in validated:
+                        self._remaining_budget(deadline, "unzipping wheels")
+                        if (
+                            len(parts) == 2
+                            and parts[0] == dist_info
+                            and parts[1].upper() in ("RECORD", "INSTALLER")
+                        ):
+                            continue
                         target, executable = _member_target(
-                            parts, site_packages, scripts_dir, venv_dir
+                            parts,
+                            purelib=purelib,
+                            platlib=platlib,
+                            default_base=root_base,
+                            scripts_dir=scripts_dir,
+                            venv_dir=venv_dir,
                         )
                         _check_wheel_target_name(venv_dir, target)
                         _make_parent_dirs(venv_dir, target)
@@ -1379,6 +2118,7 @@ class EnvironmentCache:
                         fd = _open_new_file(target, mode)
                         with os.fdopen(fd, "wb") as dest, archive.open(info) as source:
                             while chunk := source.read(_HASH_CHUNK):
+                                self._remaining_budget(deadline, "unzipping wheels")
                                 total_written += len(chunk)
                                 if total_written > limit:
                                     raise BudgetExceeded(
@@ -1388,12 +2128,22 @@ class EnvironmentCache:
                                 dest.write(chunk)
                         if executable:
                             _rewrite_script_shebang(target, interpreter)
+                        files.append(target)
+                    dist_infos.append((root_base, dist_info, files))
             except zipfile.BadZipFile as exc:
                 raise DependencyError(
                     f"invalid wheel archive {os.path.basename(wheel_path)}",
                     reason="invalid-wheel",
                 ) from exc
-        _install_console_scripts(venv_dir, site_packages, scripts_dir, interpreter)
+            except OSError as exc:
+                raise DependencyError(
+                    f"cannot read wheel archive {os.path.basename(wheel_path)}: {exc}",
+                    reason="wheel-install-failed",
+                ) from exc
+        _install_console_scripts(venv_dir, scripts_dir, interpreter, dist_infos)
+        for root_base, dist_info, files in dist_infos:
+            self._remaining_budget(deadline, "writing wheel metadata")
+            _write_installer_and_record(root_base, dist_info, files)
 
     def _write_building_marker(self, entry_dir: str) -> None:
         path = _building_marker_path(entry_dir)
@@ -1405,26 +2155,39 @@ class EnvironmentCache:
             flags |= getattr(os, "O_NOFOLLOW", 0)
         else:
             flags |= getattr(os, "O_BINARY", 0)
-        fd = os.open(path, flags, 0o600)
+        try:
+            fd = os.open(path, flags, 0o600)
+        except OSError as exc:
+            raise DependencyError(
+                f"cannot create building marker {path}: {exc}",
+                reason="building-marker-failed",
+            ) from exc
         try:
             if os.name == "posix":
                 with contextlib.suppress(OSError):
                     os.fchmod(fd, 0o600)
             os.write(fd, payload)
+        except OSError as exc:
+            raise DependencyError(
+                f"cannot write building marker {path}: {exc}",
+                reason="building-marker-failed",
+            ) from exc
         finally:
             os.close(fd)
 
     def _build_and_install(
         self,
-        key: str,
-        key_inputs: Mapping[str, str],
+        full_key: str,
+        short_key: str,
+        key_inputs: Mapping[str, object],
         resolved: ResolvedSet,
         entry_dir: str,
         interp_rel: str,
     ) -> None:
         budgets = self._config.budgets
+        deadline = self._build_deadline()
         tmp_root = os.path.join(self._root, _TMP_DIR)
-        wheels_staging = tempfile.mkdtemp(prefix="build-", dir=tmp_root)
+        wheels_staging = tempfile.mkdtemp(prefix=f"build-{short_key}-", dir=tmp_root)
         if os.name == "posix":
             with contextlib.suppress(OSError):
                 os.chmod(wheels_staging, 0o700)
@@ -1433,9 +2196,10 @@ class EnvironmentCache:
         try:
             wheels_dir = os.path.join(wheels_staging, "wheels")
             os.makedirs(wheels_dir, mode=0o700, exist_ok=True)
-            wheel_paths = self._fetch_wheels(resolved, wheels_dir)
+            wheel_paths = self._fetch_wheels(resolved, wheels_dir, deadline=deadline)
             unpacked = 0
             for wheel_path in wheel_paths:
+                self._remaining_budget(deadline, "prechecking wheel sizes")
                 unpacked += _wheel_unpacked_size(wheel_path)
                 if unpacked > budgets.max_unpacked_bytes:
                     raise BudgetExceeded(
@@ -1453,17 +2217,30 @@ class EnvironmentCache:
                     os.chmod(entry_dir, 0o700)
             self._write_building_marker(entry_dir)
             venv_dir = os.path.join(entry_dir, _VENV_DIR)
-            self._create_venv(venv_dir)
+            self._create_venv(venv_dir, deadline=deadline, cwd=wheels_staging)
             interpreter = os.path.join(entry_dir, *interp_rel.split("/"))
-            if self._venv_has_pip(interpreter):
-                self._pip_install(interpreter, wheels_dir, wheel_paths)
+            if self._venv_has_pip(interpreter, deadline=deadline, cwd=wheels_staging):
+                self._pip_install(
+                    interpreter,
+                    wheels_dir,
+                    wheel_paths,
+                    deadline=deadline,
+                    cwd=wheels_staging,
+                )
             else:
-                self._unzip_install(venv_dir, interpreter, wheel_paths)
+                self._unzip_install(
+                    venv_dir,
+                    interpreter,
+                    wheel_paths,
+                    deadline=deadline,
+                    cwd=wheels_staging,
+                )
             shutil.rmtree(wheels_dir, ignore_errors=True)
+            self._remaining_budget(deadline, "writing entry manifest")
             now = self._time()
             manifest: dict[str, Any] = {
                 "version": _MANIFEST_VERSION,
-                "key": key,
+                "key": full_key,
                 "key_inputs": dict(key_inputs),
                 "created": now,
                 "last_used": now,
@@ -1480,11 +2257,17 @@ class EnvironmentCache:
                 "files": _hash_tree(entry_dir),
             }
             _write_manifest(entry_dir, manifest)
-            os.unlink(_building_marker_path(entry_dir))
+            try:
+                os.unlink(_building_marker_path(entry_dir))
+            except OSError as exc:
+                raise DependencyError(
+                    f"cannot publish cache entry {entry_dir}: {exc}",
+                    reason="publish-failed",
+                ) from exc
             published = True
         finally:
             if not published and entry_started:
-                with contextlib.suppress(OSError):
+                with contextlib.suppress(DependencyError):
                     _remove_entry(entry_dir)
             shutil.rmtree(wheels_staging, ignore_errors=True)
 
@@ -1495,7 +2278,8 @@ class EnvironmentCache:
 
     def _ensure_entry(self, resolved: ResolvedSet, *, lease: Lease | None = None) -> str:
         key_inputs = _key_inputs(resolved)
-        key = _cache_key(key_inputs)
+        full_key = _cache_key_hash(key_inputs)
+        key = full_key[:_CACHE_KEY_HEX]
         entry_dir = self._entry_dir(key)
         interp_rel = _interpreter_relpath()
         interpreter = os.path.join(entry_dir, *interp_rel.split("/"))
@@ -1530,12 +2314,12 @@ class EnvironmentCache:
                 if not building:
                     manifest = _read_manifest(entry_dir)
                     leased = self._entry_has_live_lease(entry_dir, now)
-                    valid = (
+                    if (
                         manifest is not None
-                        and manifest.get("key") == key
+                        and _manifest_matches_key(manifest, key, full_key)
                         and os.path.isfile(interpreter)
-                    )
-                    if valid and (leased or not self._is_expired(manifest, now)):
+                        and (leased or not self._is_expired(manifest, now))
+                    ):
                         self._touch(entry_dir, manifest)
                         if lease is not None:
                             lease._attach()
@@ -1549,7 +2333,9 @@ class EnvironmentCache:
                         _remove_entry(entry_dir)
                     if self._config.offline:
                         self._require_offline_wheels(resolved)
-                    self._build_and_install(key, key_inputs, resolved, entry_dir, interp_rel)
+                    self._build_and_install(
+                        full_key, key, key_inputs, resolved, entry_dir, interp_rel
+                    )
                     if lease is not None:
                         lease._attach()
                     return interpreter
@@ -1595,8 +2381,88 @@ class EnvironmentCache:
         self._ensure_entry(resolved, lease=lease)
         return lease
 
+    def _collect_orphans(self, now: float) -> int:
+        removed = 0
+        try:
+            root_names = sorted(os.listdir(self._root))
+        except OSError:
+            root_names = []
+        for name in root_names:
+            if not (name.startswith(".sweep-") and name.endswith(".tmp")):
+                continue
+            path = os.path.join(self._root, name)
+            try:
+                info = os.lstat(path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            if now - info.st_mtime <= self._lock_stale_seconds:
+                continue
+            if _remove_entry(path):
+                removed += 1
+
+        tmp_dir = os.path.join(self._root, _TMP_DIR)
+        try:
+            tmp_names = sorted(os.listdir(tmp_dir))
+        except OSError:
+            tmp_names = []
+        for name in tmp_names:
+            if not name.startswith("build-"):
+                continue
+            path = os.path.join(tmp_dir, name)
+            try:
+                info = os.lstat(path)
+            except OSError:
+                continue
+            if stat.S_ISLNK(info.st_mode):
+                continue
+            parts = name.split("-")
+            key = (
+                parts[1]
+                if len(parts) >= 3
+                and len(parts[1]) == _CACHE_KEY_HEX
+                and all(ch in "0123456789abcdef" for ch in parts[1])
+                else None
+            )
+            lock: _CacheLock | None = None
+            if key is not None:
+                lock = self._new_lock(key)
+                if not lock.acquire(0.0):
+                    continue
+            try:
+                try:
+                    info = os.lstat(path)
+                except OSError:
+                    continue
+                if now - info.st_mtime > self._lock_stale_seconds and _remove_entry(path):
+                    removed += 1
+            finally:
+                if lock is not None:
+                    lock.release()
+
+        locks_dir = self._locks_dir()
+        try:
+            lock_names = sorted(os.listdir(locks_dir))
+        except OSError:
+            lock_names = []
+        for name in lock_names:
+            if not name.endswith(".lock"):
+                continue
+            path = os.path.join(locks_dir, name)
+            try:
+                info = os.lstat(path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            lock = _CacheLock(path, time_fn=self._time, stale_seconds=self._lock_stale_seconds)
+            if lock.break_stale():
+                removed += 1
+        return removed
+
     def sweep(self, *, force: bool = False) -> int:
-        """Evict expired entries; return the number removed.
+        """Evict expired entries and orphan build or lock state; return count removed.
 
         Args:
             force: Run even if the ``sweep_interval`` throttle has not elapsed.
@@ -1609,14 +2475,18 @@ class EnvironmentCache:
                     last = float(handle.read().strip())
             except (OSError, ValueError):
                 last = None
-            if last is not None and (now - last) < self._config.sweep_interval:
+            if (
+                last is not None
+                and math.isfinite(last)
+                and 0.0 <= (now - last) < self._config.sweep_interval
+            ):
                 return 0
+        removed = self._collect_orphans(now)
         envs_dir = self._envs_dir()
         try:
             names = sorted(os.listdir(envs_dir))
         except OSError:
             names = []
-        removed = 0
         survivors: list[tuple[str, str, int, float, bool]] = []
         busy_paths: list[str] = []
         for name in names:
@@ -1630,24 +2500,23 @@ class EnvironmentCache:
             try:
                 if _is_building(entry_dir):
                     age = _building_age(entry_dir, now)
-                    if age is not None and age > self._lock_stale_seconds:
-                        _remove_entry(entry_dir)
+                    if (
+                        age is not None
+                        and age > self._lock_stale_seconds
+                        and _remove_entry(entry_dir)
+                    ):
                         removed += 1
                     continue
                 manifest = _read_manifest(entry_dir)
                 leased = self._entry_has_live_lease(entry_dir, now)
-                if not leased and (
-                    manifest is None
-                    or manifest.get("key") != name
-                    or self._is_expired(manifest, now)
-                ):
-                    _remove_entry(entry_dir)
-                    removed += 1
+                invalid = not _manifest_matches_key(manifest, name) or (
+                    manifest is not None and self._is_expired(manifest, now)
+                )
+                if not leased and invalid:
+                    if _remove_entry(entry_dir):
+                        removed += 1
                 else:
-                    try:
-                        size = _dir_size(entry_dir)
-                    except OSError:
-                        size = 0
+                    size = _dir_size(entry_dir)
                     last_used = float(manifest["last_used"]) if manifest is not None else 0.0
                     survivors.append((name, entry_dir, size, last_used, leased))
             finally:
@@ -1655,6 +2524,7 @@ class EnvironmentCache:
         limit = self._config.cache_max_bytes
         total = sum(item[2] for item in survivors)
         total += sum(_dir_size(path) for path in busy_paths)
+        total += _dir_size(os.path.join(self._root, _TMP_DIR))
         if total > limit:
             survivors.sort(key=lambda item: (item[3], item[0]))
             for name, entry_dir, size, _last_used, leased in survivors:
@@ -1669,9 +2539,9 @@ class EnvironmentCache:
                     if os.path.isdir(entry_dir) and not os.path.islink(entry_dir):
                         if self._entry_has_live_lease(entry_dir, self._time()):
                             continue
-                        _remove_entry(entry_dir)
-                        removed += 1
-                        total -= size
+                        if _remove_entry(entry_dir):
+                            removed += 1
+                            total -= size
                 finally:
                     lock.release()
         _write_timestamp(last_path, now)

@@ -443,7 +443,11 @@ interpreter or its site-packages.
 ### Configuration and immutability
 
 - `EnvironmentCache` takes the frozen `DepsConfig` at construction and keeps
-  it. It exposes read-only properties (`config`, `cache_root`) and no setters.
+  it. It exposes read-only properties (`config`, `cache_root`, and internal
+  `_config`) and no setters. Raw `OSError` during construction is mapped to
+  `DependencyError` (`reason="cache-init-failed"`). Constructor test seams
+  (`time_fn`, `wheel_source`, `command_runner`, lock/lease timings, unzip
+  limits) are keyword-only and documented on the class.
 - Environment variables are read once by `_deps_integrity.load_config` (#47),
   not by `EnvironmentCache`. `config.cache_dir` overrides the default root.
 - Default cache root: `$XDG_CACHE_HOME/codecell` or `~/.cache/codecell` on
@@ -452,14 +456,21 @@ interpreter or its site-packages.
 
 ### Cache layout and permissions
 
-- Key: SHA-256 of the JSON-encoded key inputs: implementation, Python
-  version, platform tag, `ResolvedSet.spec_hash()` and `wheel_digests` (a
-  SHA-256 over the sorted wheel name/version/filename/sha256 lines).
+- Key: the entry directory name `<key>` is the first 24 hex characters of the
+  SHA-256 of the JSON-encoded key inputs; the manifest keeps the full 64-hex
+  digest. Key inputs have `format_version` (`2`), runtime facts from the
+  running interpreter (`implementation`, full `python` version, normalised
+  `platform`, `abi` from `SOABI`/cache tag, `libc` from `platform.libc_ver()`,
+  `pip_version`), `ResolvedSet.spec_hash()` and `wheel_digests` (a SHA-256 over
+  the sorted wheel name/version/filename/sha256 lines). `_key_inputs` rejects
+  a resolved set whose implementation, Python major.minor or normalised
+  platform differs from the running interpreter
+  (`DependencyError`, `reason="interpreter-mismatch"`).
 - Layout: `<root>/envs/<key>/venv/`, `<root>/envs/<key>/manifest.json`,
   `<root>/envs/<key>/building` (build marker until publish),
   `<root>/envs/<key>/inuse/<pid>-<token>` (transient lease markers),
-  `<root>/locks/<key>.lock`, `<root>/tmp/build-*/` (temporary wheel download
-  area), `<root>/last_sweep`.
+  `<root>/locks/<key>.lock`, `<root>/tmp/build-<key>-*/` (temporary wheel
+  download area), `<root>/last_sweep`.
 - On POSIX the root must be a real directory (not a symlink), owned by the
   effective uid, and not group- or world-writable (`st_mode & 0o022 == 0`).
   New cache directories are created mode `0700`. A root failing these checks
@@ -482,70 +493,105 @@ then the `building` marker is removed (publish). Venvs are not relocatable, so
 the venv is built directly at its final path `envs/<key>/venv` under the
 per-key lock; entry-point script shebangs and `activate` scripts therefore
 contain the final interpreter path. Wheel-provided scripts work because paths
-are final; `python -m` is always safe. Version 1 fields: `version` (`1`), `key`,
-`key_inputs` (`implementation`, `python`, `platform`, `spec_hash`,
-`wheel_digests`), `created`,
-`last_used`, `interpreter` (relative path), `wheels` (name, version, filename,
-sha256), and `files`. `files` lists every file below the entry except
-`manifest.json` and the root `building` marker, sorted by POSIX-style relative
-path, with `sha256` and `size`; a POSIX symlink is recorded with the SHA-256 and
-length of its target text plus a `symlink` field. Module #47 verifies this list
-for `verify_cache_entry`.
+are final; `python -m` is always safe. Version 1 fields: `version` (`1`), `key`
+(full 64-hex digest whose first 24 characters name the directory), `key_inputs`
+(`format_version`, `implementation`, `python`, `platform`, `abi`, `libc`,
+`pip_version`, `spec_hash`, `wheel_digests`), `created`, `last_used`,
+`interpreter` (relative path), `wheels` (name, version, filename, sha256), and
+`files`. `created`/`last_used` must be finite numbers (non-finite manifests
+are discarded). `files` lists every file below the entry except `manifest.json`
+and the root `building` marker, sorted by POSIX-style relative path, with
+`sha256` and `size`; a POSIX symlink is recorded with the SHA-256 and length of
+its target text plus a `symlink` field holding the relative target when it
+stays inside the entry or `"external"` for absolute/escaping targets (never
+the raw absolute path). Manifest write/replace failures raise `DependencyError`
+(`reason="manifest-write-failed"`). Module #47 verifies this list for
+`verify_cache_entry`.
 
 ### Provisioning (atomic, wheel-only)
 
-1. A cache hit requires a valid manifest whose key matches the directory,
-   an existing interpreter, and neither TTL expired; it updates `last_used`.
+1. A cache hit requires a valid manifest whose full key is recomputed from
+   `key_inputs`, whose 24-hex prefix matches the directory name, an existing
+   interpreter, and neither TTL expired; it updates `last_used`.
 2. A miss in offline mode requires every wheel to exist in
    `config.wheelhouse`; otherwise `OfflineMiss` is raised before any fetch or
-   network attempt.
+   network attempt. Offline mode ignores an injected `WheelSource` and uses
+   only `config.wheelhouse`.
 3. Wheels are fetched through the injectable `WheelSource` protocol
-   (`fetch(wheel, dest_dir) -> local path`). The default source only copies
-   from `config.wheelhouse`; the networked source belongs to the integration
-   step. Every fetched wheel must carry a valid 64-character lowercase hex
-   `sha256`: an empty digest raises `DependencyError` (`reason="no_digest"`),
-   any malformed value raises `DependencyError` (`reason="bad_digest"`), and
-   the fetched file's SHA-256 must match (`reason="wheel-hash-mismatch"`).
-   Digests are part of the key inputs (`wheel_digests`).
-4. Budgets are enforced: package count, download bytes, unpacked wheel bytes
-   (pre-checked from zip metadata and enforced while extracting), and
-   `Budgets.install_timeout` on every subprocess (`BudgetExceeded`). The unzip
-   fallback also caps the total member count (`max_zip_members` constructor
-   keyword, default 20000; `BudgetExceeded`, `reason="member-count"`) and each
-   member's compression ratio (`max_compression_ratio`, default 200;
-   `DependencyError`, `reason="compression-ratio"`).
+   (`fetch(wheel, dest_dir, *, timeout=None, max_bytes=None) -> local path`).
+   The remaining run deadline and remaining download-byte budget are passed to
+   each fetch; the default source copies from `config.wheelhouse` while
+   enforcing both, and the caller enforces them again after fetch. The
+   networked source belongs to the integration step. Every fetched wheel must
+   carry a valid 64-character lowercase hex `sha256`: an empty digest raises
+   `DependencyError` (`reason="no_digest"`), any malformed value raises
+   `DependencyError` (`reason="bad_digest"`), and the fetched file's SHA-256
+   must match (`reason="wheel-hash-mismatch"`). Digests are part of the key
+   inputs (`wheel_digests`).
+4. Budgets are enforced: package count, download bytes (including during
+   fetch), unpacked wheel bytes (pre-checked from zip metadata and enforced
+   while extracting), and one total wall-clock deadline from
+   `Budgets.install_timeout` covering fetch, venv creation, pip probe, pip
+   install and unzip fallback (`BudgetExceeded`, `reason="timeout"`). The
+   unzip fallback also caps the total member count (`max_zip_members`
+   constructor keyword, default 20000; `BudgetExceeded`,
+   `reason="member-count"`) and each member's compression ratio
+   (`max_compression_ratio`, default 200; `DependencyError`,
+   `reason="compression-ratio"`).
 5. The venv is created directly at its final path `envs/<key>/venv` under the
    per-key lock, after writing a `building` marker file in `envs/<key>/`, with
-   the stdlib `venv` module (with pip). If `ensurepip` is unavailable (for
-   example Debian system Python), the error names the missing `python3-venv`
-   package.
-6. Wheels are installed inside the venv with
-   `pip --isolated install --no-index --no-deps --only-binary=:all:
-   --find-links <staging wheels>` and no cache. If pip is absent, wheels are
-   unpacked into the venv's site-packages: member names are validated
-   (relative, no `..`, absolute path, drive letter, backslash or NUL; only the
-   `purelib`/`platlib`/`scripts`/`data`/`headers` `.data` schemes; no target
-   named `pyvenv.cfg` or `bin/python*`/`Scripts/python*`), symlink and
-   special-file members are refused, every target must not already exist or
-   be a symlink, parent directories are created without following symlinks,
-   `realpath` containment of the parent against the venv root is checked, and
-   files are opened `O_NOFOLLOW|O_CREAT|O_EXCL` on POSIX (`O_CREAT|O_EXCL`
-   elsewhere). The fallback rewrites `#!python` shebangs in `.data/scripts`
-   and generates `console_scripts` launchers from `entry_points.txt`. Package
-   code is never executed at install time. (`zipfile` truncates member names
-   at NUL while reading; `_zip_member_parts` also rejects NUL defensively.)
+   the stdlib `venv` module (with pip). Subprocesses run with `-I`, `cwd` set
+   to the build staging directory, and a minimal scrubbed environment that
+   omits `PYTHONPATH`, `PYTHONSTARTUP`, `PYTHONHOME`, `VIRTUAL_ENV` and
+   `PIP_*`. If `ensurepip` is unavailable (for example Debian system Python),
+   the error names the missing `python3-venv` package.
+6. A pip probe reports absent pip only for a known "no module named pip"
+   failure; any other probe failure raises `DependencyError`
+   (`reason="pip-probe-failed"`) instead of falling back silently. Wheels are
+   installed inside the venv with `pip --isolated install --no-index --no-deps
+   --only-binary=:all: --find-links <staging wheels>` and no cache. If pip is
+   absent, wheels are unpacked into the venv's site-packages: wheel `Tag`
+   metadata must match the running interpreter (`reason="incompatible-wheel"`),
+   `Root-Is-Purelib` selects purelib or platlib for top-level files while
+   `.data/purelib`/`.data/platlib` map to their own scheme roots, member names
+   are validated (relative, no `..`, absolute path, drive letter, backslash or
+   NUL; only the `purelib`/`platlib`/`scripts`/`data`/`headers` `.data`
+   schemes; no target named `pyvenv.cfg` or `bin/python*`/`Scripts/python*`),
+   symlink and special-file members are refused, every target must not already
+   exist or be a symlink (file/directory collisions raise `unsafe-wheel`),
+   parent directories are created without following symlinks, `realpath`
+   containment of the parent against the venv root is checked, and files are
+   opened `O_NOFOLLOW|O_CREAT|O_EXCL` on POSIX (`O_CREAT|O_EXCL` elsewhere).
+   The fallback rewrites `#!python` shebangs in `.data/scripts`, generates
+   `console_scripts` launchers only from dist-info directories extracted by
+   this install (refusing duplicate script names across wheels), and writes
+   `INSTALLER` (`codecell`) and `RECORD` with SHA-256 hashes. Package code is
+   never executed at install time; `.pth` files are executed by Python's
+   `site` module at interpreter startup (including `import` lines), so wheels
+   in this fallback are trusted like pip-installed wheels. (`zipfile`
+   truncates member names at NUL while reading; `_zip_member_parts` also
+   rejects NUL defensively.)
 7. A per-key lock file (`O_CREAT|O_EXCL`, created mode `0600`, carrying pid,
-   timestamp and token; stale after `lock_stale_seconds`, default 600 s) makes
-   provisioning exclusive. Concurrent callers wait for the winner and reuse
-   the finished entry. Locks do not use `fcntl`.
+   host, timestamp and token) makes provisioning exclusive. A held lock
+   refreshes its file mtime from a heartbeat thread during long builds; stale
+   locks (older than `lock_stale_seconds`, default 600 s, not fresh by mtime,
+   and not owned by a live pid on the same host) are broken with an atomic
+   rename. An empty/corrupt lock file falls back to mtime age; waiters use a
+   short bounded sleep and a timeout greater than the stale threshold.
+   Concurrent callers wait for the winner and reuse the finished entry. Locks
+   do not use `fcntl`; lock I/O errors raise `DependencyError`
+   (`reason="cache-lock-error"`).
 8. On success the manifest is written in the entry directory and then the
    `building` marker is removed (publish). Readers and sweep ignore entries
    that contain a `building` marker; a leftover directory whose marker is
    older than `lock_stale_seconds` is an orphan and is removed by sweep or the
    next provisioning run. On any failure after the entry directory is created
    (including `KeyboardInterrupt`) the whole entry directory is removed; no
-   partial entry is left. Only the temporary wheel download area stays under
-   `<root>/tmp/build-*/` and is always removed in a `finally` block.
+   partial entry is left. Removal failures raise `DependencyError`
+   (`reason="cache-remove-failed"`) and failed removals are never counted as
+   removed; `rmtree` uses `onexc` on Python 3.12+ and `onerror` before. Only
+   the temporary wheel download area stays under `<root>/tmp/build-<key>-*/`
+   and is always removed in a `finally` block.
 
 ### TTL, size cap and sweep
 
@@ -554,17 +600,23 @@ for `verify_cache_entry`.
 - An entry survives only while **both** clocks hold:
   `now - last_used <= entry_idle_ttl` and `now - created <= cache_ttl`.
   Expired entries are removed; then remaining entries are evicted
-  oldest-first (by `last_used`) until the total size is under
-  `cache_max_bytes`.
+  oldest-first (by `last_used`) until the total size (entries, busy entries
+  and `<root>/tmp`) is under `cache_max_bytes`.
 - A busy entry (its lock file is held by an active run) is never deleted.
 - Entries containing a `building` marker are ignored by sweep and readers
   until the marker is older than `lock_stale_seconds`; then they are treated
   as orphans and removed.
 - `sweep(force=False)` is synchronous and runs at construction and before
   provisioning, throttled by `<root>/last_sweep` to at most once per
-  `sweep_interval`; `force=True` bypasses the throttle for tests. There is no
-  background thread other than lease heartbeats. The clock is injectable
-  (`time_fn`, default `time.time`).
+  `sweep_interval`; `force=True` bypasses the throttle for tests. A
+  future-dated `last_sweep` is treated as due. Sweep also collects orphan
+  `tmp/build-*` trees older than the stale threshold (under that key's lock
+  when the directory carries a key), stale `.sweep-*.tmp` files and stale
+  `locks/*.lock` files; the returned count includes entries and orphans
+  removed. Failure to write `last_sweep` emits `RuntimeWarning` and does not
+  fail the sweep. A failed removal raises `cache-remove-failed` and is not
+  counted. There is no background thread other than lock/lease heartbeats.
+  The clock is injectable (`time_fn`, default `time.time`).
 
 ### Leases
 
