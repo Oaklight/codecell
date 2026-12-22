@@ -432,3 +432,140 @@ side reaches across the wire.
 | Change | Issue | Effect on this document |
 |---|---|---|
 | Frame integrity across a shared interpreter | #21 | Implemented: supervisor/executor split, data-only internal channel, host frames built only by the supervisor, Linux non-dumpable (supervisor, executor, and calling parent during `execute()`), Windows Job Object with fallback, bounded supervisor queues. Residual same-uid kill/parent-proc after restore, non-Linux dumpable gaps, and Windows Job Object API failure are documented in §3 |
+
+
+## 10. Dependency environments: configuration and integrity
+
+Status: the configuration and integrity module `codecell._deps_integrity` is
+implemented for epic #43 / #47. Provisioning (#45) and manifest policy (#44)
+call into it; tests are CI-only and were not run locally.
+
+### 10.1 Sealed deployment configuration (`load_config`)
+
+`load_config(**overrides) -> DepsConfig` builds the deployment configuration
+from explicit keyword arguments and `CODECELL_*` environment variables. The
+environment is copied into a local snapshot once at call time. Explicit
+arguments win over the environment key by key. The returned `DepsConfig` is a
+frozen dataclass (`@dataclass(frozen=True)`): there is no setter, assigning to
+a field raises `FrozenInstanceError`, and later environment changes are
+ignored. `object.__setattr__` can still bypass a frozen dataclass inside the
+same process; that is out of reach of this API and is not claimed to be
+blocked.
+
+| Setting | Environment variable | Default |
+|---|---|---|
+| `cache_dir` | `CODECELL_CACHE_DIR` | per-OS cache root (`None` here) |
+| `offline` | `CODECELL_OFFLINE` | `False` |
+| `index_url` | `CODECELL_INDEX_URL` | `None` (PyPI) |
+| `wheelhouse` | `CODECELL_WHEELHOUSE` | `None` |
+| `entry_idle_ttl` | `CODECELL_ENTRY_IDLE_TTL` | 24 h |
+| `cache_ttl` | `CODECELL_CACHE_TTL` | 7 days |
+| `cache_max_bytes` | `CODECELL_CACHE_MAX_BYTES` | 2 GiB |
+| `sweep_interval` | `CODECELL_SWEEP_INTERVAL` | 1 h |
+| `budgets.max_packages` | `CODECELL_MAX_PACKAGES` | 64 |
+| `budgets.max_download_bytes` | `CODECELL_MAX_DOWNLOAD_BYTES` | 512 MiB |
+| `budgets.max_unpacked_bytes` | `CODECELL_MAX_UNPACKED_BYTES` | 1 GiB |
+| `budgets.install_timeout` | `CODECELL_INSTALL_TIMEOUT` | 300 s |
+
+Validation at construction:
+
+- `CODECELL_OFFLINE` accepts `1`/`true`/`yes`/`on` (case-insensitive) and
+  `0`/`false`/`no`/`off`; any other value (including an empty value) raises
+  `ValueError`. Other numeric variables must be positive finite numbers;
+  integers must be integers.
+- `cache_dir` must be absolute or start with `~` (expanded with
+  `os.path.expanduser`).
+- `index_url` must use `https`. Plain `http` is accepted only for `localhost`,
+  `127.0.0.1`, and `::1`.
+- `wheelhouse`, when given, must be an existing directory.
+- Unknown override keys, unknown budget fields, and malformed values raise
+  `ValueError`. Passing both `budgets` and an individual budget field raises
+  `ValueError`.
+- `offline=True` together with an `index_url` is not an error: offline takes
+  precedence and no index is used. `offline=True` with neither a cache
+  directory nor a wheelhouse is also allowed; a cache miss fails later.
+- A mapping passed as `budgets` is copied into a frozen `Budgets`; mutating
+  the caller's mapping later has no effect.
+
+### 10.2 Cache directory safety (`check_cache_root`, `secure_mkdir`)
+
+`check_cache_root(path)` raises `IntegrityError` on an unsafe cache root.
+
+- POSIX: refuse a symlink (`symlink`), a non-directory (`not_directory`), a
+  directory not owned by the current effective uid (`owner`), or a directory
+  that is group- or world-writable (`permissions`).
+- Windows: only the symlink/junction (reparse point) check and the directory
+  check apply. Windows ACLs and ownership are not inspected; deployments on
+  Windows must set the ACL themselves.
+- Missing paths raise `missing`.
+
+`secure_mkdir(path)` creates the missing directory chain with mode `0700` and
+returns the normalised path; an existing path is accepted only if
+`check_cache_root` accepts it.
+
+### 10.3 Cache-entry manifest (`write_entry_manifest`, `verify_cache_entry`)
+
+The canonical manifest is `MANIFEST_NAME = "manifest.json"` in the cache entry
+directory. It is a UTF-8 JSON object with keys:
+
+- `created`: Unix timestamp in seconds (number);
+- `last_used`: Unix timestamp in seconds (number);
+- `key`: cache key string;
+- `files`: object mapping each entry-relative POSIX path (`/` separators) to
+  its lowercase SHA-256 hex digest.
+
+`write_entry_manifest(path, extra=None)` is the single writer of this format.
+It computes the hashes of all files under the entry, ignores `__pycache__`
+directories, `*.pyc` files, and `manifest.json` itself, copies `extra` keys
+(such as `created`, `last_used`, `key`; `extra` may not supply `files`), and
+writes `manifest.json` atomically: a `0600` temporary file in the entry
+directory, `fsync`, then `os.replace`. #45 must call `write_entry_manifest`
+instead of writing its own manifest so the format cannot drift.
+
+`verify_cache_entry(path)` loads the manifest and raises `IntegrityError` with
+`.reason` set to one of:
+
+- `missing`: the entry, `manifest.json`, or a listed file is absent;
+- `mismatch`: a listed file's SHA-256 differs from the manifest;
+- `unlisted`: a file exists in the entry tree but is not listed (the same
+  `__pycache__`, `*.pyc`, and `manifest.json` exclusions apply);
+- `symlink`: a symlink inside the entry resolves outside the entry directory,
+  including a listed file or a directory symlink;
+- `bad_manifest`: `manifest.json` is malformed: not a JSON object, `files` is
+  not a mapping, a path escapes the entry, or a digest is not a SHA-256 hex
+  digest.
+
+Verification is fail-closed for the caller: a tampered entry is reported and
+must be discarded or re-provisioned, never reused. It is also point-in-time
+and detection only. A same-uid process can rewrite a cache entry between
+verification and use, or rewrite the manifest together with the files.
+
+### 10.4 codecell module integrity (`verify_codecell_files`)
+
+`verify_codecell_files()` compares installed `codecell/*.py` files with the
+installed wheel `RECORD` in `codecell-*.dist-info` (PEP 376/427 rows
+`path,sha256=<urlsafe-base64>,size`). It reads only paths under the installed
+`codecell` package directory and refuses paths escaping that directory.
+
+- Returns `True` when at least one `codecell/*.py` entry matched.
+- Returns `False` without raising when no dist-info or no usable `RECORD` is
+  available (editable install or source tree), i.e. verification did not
+  happen.
+- Raises `IntegrityError` with reason `missing`, `mismatch`, `symlink`, or
+  `bad_manifest` on a failed check.
+
+This is detection, not prevention: an attacker who can rewrite both a module
+and the `RECORD` digest defeats it. OS-enforced read-only installation
+requires #30 and the 0.4 container/namespace backend.
+
+### 10.5 TOCTOU and what is not enforced
+
+`verify_cache_entry` and `verify_codecell_files` are called immediately before
+each interpreter launch. There is still a time-of-check/time-of-use window: a
+same-uid, non-sandboxed process can rewrite files in the cache or in the
+codecell installation after verification and before use. Preventing that needs
+an OS-enforced read-only view or a separate namespace (#30 and the 0.4
+container/namespace backend). User code and dependency manifests cannot change
+the configuration through this API: configuration is a frozen object with no
+setter and no path from provisioning code. See `THREAT_MODEL.md` for the
+enforced / detected / not-enforced table.
