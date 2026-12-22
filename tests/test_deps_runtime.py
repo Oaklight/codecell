@@ -513,12 +513,19 @@ def test_default_cache_root_is_sealed_against_later_env_mutation(monkeypatch, tm
     home = tmp_path / "home"
     other_home = tmp_path / "other-home"
     xdg = tmp_path / "xdg"
+    local = tmp_path / "local"
     monkeypatch.delenv("CODECELL_CACHE_DIR", raising=False)
     monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
     config = configure_dependencies()
-    expected = os.path.abspath(str(home / ".cache" / "codecell"))
+    if sys.platform.startswith("win"):
+        expected = os.path.abspath(str(local / "codecell" / "Cache"))
+    elif sys.platform == "darwin":
+        expected = os.path.abspath(str(home / "Library" / "Caches" / "codecell"))
+    else:
+        expected = os.path.abspath(str(home / ".cache" / "codecell"))
     assert config.cache_dir == expected
     monkeypatch.setenv("HOME", str(other_home))
     monkeypatch.setenv("USERPROFILE", str(other_home))

@@ -13,6 +13,7 @@ import importlib.metadata
 import json
 import os
 import stat
+import sys
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 
@@ -425,26 +426,38 @@ def test_offline_without_cache_is_allowed():
     assert cfg.wheelhouse is None
 
 
+def _expected_default_cache_dir(home: Path, xdg: Path | None, local: Path) -> str:
+    if sys.platform.startswith("win"):
+        return os.path.abspath(str(local / "codecell" / "Cache"))
+    if sys.platform == "darwin":
+        return os.path.abspath(str(home / "Library" / "Caches" / "codecell"))
+    base = xdg if xdg is not None else home / ".cache"
+    return os.path.abspath(str(base / "codecell"))
+
+
 def test_default_cache_dir_is_resolved_once_from_env_snapshot(monkeypatch, tmp_path):
     home_a = tmp_path / "home-a"
     home_b = tmp_path / "home-b"
     xdg_a = tmp_path / "xdg-a"
+    local_a = tmp_path / "local-a"
     monkeypatch.setenv("HOME", str(home_a))
     monkeypatch.setenv("USERPROFILE", str(home_a))
+    monkeypatch.setenv("LOCALAPPDATA", str(local_a))
     monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
     monkeypatch.delenv("CODECELL_CACHE_DIR", raising=False)
     cfg = load_config()
-    assert cfg.cache_dir == os.path.abspath(str(home_a / ".cache" / "codecell"))
+    expected_a = _expected_default_cache_dir(home_a, None, local_a)
+    assert cfg.cache_dir == expected_a
     monkeypatch.setenv("HOME", str(home_b))
     monkeypatch.setenv("USERPROFILE", str(home_b))
     monkeypatch.setenv("XDG_CACHE_HOME", str(xdg_a))
     monkeypatch.setenv("CODECELL_CACHE_DIR", str(tmp_path / "other"))
     assert load_config().cache_dir == os.path.abspath(str(tmp_path / "other"))
     monkeypatch.delenv("CODECELL_CACHE_DIR")
-    assert load_config().cache_dir == os.path.abspath(str(xdg_a / "codecell"))
+    assert load_config().cache_dir == _expected_default_cache_dir(home_b, xdg_a, local_a)
     monkeypatch.delenv("XDG_CACHE_HOME")
-    assert load_config().cache_dir == os.path.abspath(str(home_b / ".cache" / "codecell"))
-    assert cfg.cache_dir == os.path.abspath(str(home_a / ".cache" / "codecell"))
+    assert load_config().cache_dir == _expected_default_cache_dir(home_b, None, local_a)
+    assert cfg.cache_dir == expected_a
 
 
 def test_validate_config_checks_bare_construction():

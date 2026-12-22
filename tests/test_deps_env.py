@@ -191,9 +191,13 @@ def test_default_cache_root_per_os() -> None:
     assert (
         default_cache_root("darwin", {"HOME": "/Users/me"}) == "/Users/me/Library/Caches/codecell"
     )
-    assert default_cache_root(
-        "win32", {"LOCALAPPDATA": r"C:\Users\me\AppData\Local", "USERPROFILE": r"C:\Users\me"}
-    ) == os.path.join(r"C:\Users\me\AppData\Local", "codecell", "Cache")
+    assert (
+        default_cache_root(
+            "win32",
+            {"LOCALAPPDATA": r"C:\Users\me\AppData\Local", "USERPROFILE": r"C:\Users\me"},
+        )
+        == r"C:\Users\me\AppData\Local\codecell\Cache"
+    )
 
 
 def test_config_is_frozen_and_override_wins(tmp_path: Path) -> None:
@@ -949,6 +953,9 @@ def _make_raw_wheel(
     with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for member_name, data, mode in all_members:
             info = zipfile.ZipInfo(member_name)
+            # ZipInfo.__init__ rewrites os.sep to "/" on Windows; keep the raw
+            # name so unsafe backslash names reach the installer unchanged.
+            info.filename = member_name
             info.compress_type = zipfile.ZIP_DEFLATED
             if mode is not None:
                 info.external_attr = mode << 16
@@ -2027,7 +2034,8 @@ def test_unzip_only_generates_scripts_for_extracted_dist_infos(tmp_path: Path) -
     )
     assert (scripts / "pip").read_text(encoding="utf-8") == "existing-pip\n"
     assert (scripts / "pip3").read_text(encoding="utf-8") == "existing-pip3\n"
-    assert (scripts / "mytool").read_text(encoding="utf-8").splitlines()[0] == "#!fake-python"
+    script_name = "mytool" if os.name == "posix" else "mytool.py"
+    assert (scripts / script_name).read_text(encoding="utf-8").splitlines()[0] == "#!fake-python"
 
 
 def test_unzip_duplicate_console_script_name_refused(tmp_path: Path) -> None:

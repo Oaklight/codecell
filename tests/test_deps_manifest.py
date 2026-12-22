@@ -169,6 +169,7 @@ class FakeIndex:
 def _use(monkeypatch, fake, info=None):
     monkeypatch.setattr(manifest, "_current_interpreter_info", lambda: info or LINUX)
     monkeypatch.setattr(manifest, "_make_index", lambda index_url: fake)
+    monkeypatch.setattr(manifest, "_environment", lambda: dict(FAKE_ENV))
 
 
 def _resolve(requirements, *, budgets=None):
