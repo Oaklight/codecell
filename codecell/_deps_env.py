@@ -59,6 +59,19 @@ Design
   never deleted.  ``sweep()`` runs at construction and before provisioning,
   throttled by ``last_sweep`` to at most once per ``sweep_interval`` seconds.
 
+* Leases protect a provisioned entry while user code runs: the per-key lock
+  is released before user code executes, so ``lease_for(resolved)`` returns a
+  context manager object whose ``.interpreter`` is the interpreter and which
+  writes a marker ``<entry>/inuse/<pid>-<token>``.  A daemon heartbeat thread
+  touches the marker mtime every ``lease_heartbeat`` seconds (default 30).
+  ``release()`` stops the thread and removes the marker.  A marker is stale
+  when it is older than ``lease_stale_seconds`` (default 180) and its pid is
+  dead on the same host, or it is older than the threshold and has no
+  verifiable live pid on this host (no heartbeat).  Sweep, the hit-path expiry
+  rebuild and size-cap eviction never remove an entry with a live lease; an
+  expired entry is evicted after the lease ends.  ``interpreter_for(resolved)``
+  is kept for simple use and takes no lease.
+
 * Offline mode uses only cached entries or wheels present in
   ``config.wheelhouse``; a miss raises :class:`OfflineMiss` before any wheel
   source or network operation.  Wheel fetching goes through the injectable
@@ -85,10 +98,12 @@ import hashlib
 import json
 import os
 import shutil
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 import zipfile
@@ -113,6 +128,7 @@ _ENVS_DIR = "envs"
 _TMP_DIR = "tmp"
 _LOCKS_DIR = "locks"
 _VENV_DIR = "venv"
+_INUSE_DIR = "inuse"
 _LAST_SWEEP_FILE = "last_sweep"
 _LOCK_POLL_SECONDS = 0.05
 _HASH_CHUNK = 65536
@@ -396,9 +412,9 @@ def _read_manifest(entry_dir: str) -> dict[str, Any] | None:
     return data
 
 
-def _write_manifest(directory: str, manifest: Mapping[str, Any]) -> None:
-    payload = json.dumps(manifest, sort_keys=True, indent=1).encode("utf-8") + b"\n"
-    fd, tmp_path = tempfile.mkstemp(prefix=".manifest-", suffix=".tmp", dir=directory)
+def _write_manifest(entry_dir: str, data: Mapping[str, Any]) -> None:
+    payload = json.dumps(data, sort_keys=True, indent=1).encode("utf-8") + b"\n"
+    fd, tmp_path = tempfile.mkstemp(prefix=".manifest-", suffix=".tmp", dir=entry_dir)
     try:
         with os.fdopen(fd, "wb") as handle:
             if os.name == "posix":
@@ -406,7 +422,7 @@ def _write_manifest(directory: str, manifest: Mapping[str, Any]) -> None:
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, os.path.join(directory, ENTRY_MANIFEST_NAME))
+        os.replace(tmp_path, os.path.join(entry_dir, ENTRY_MANIFEST_NAME))
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp_path)
@@ -574,6 +590,124 @@ def _ensure_within(base: str, target: str) -> None:
         )
 
 
+def _hostname() -> str:
+    try:
+        return socket.gethostname()
+    except OSError:
+        return ""
+
+
+def _pid_is_alive(pid: int) -> bool | None:
+    """Return True/False on POSIX, or None where the pid cannot be checked."""
+    if os.name != "posix":
+        return None
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+class Lease:
+    """An active lease on a cached environment entry.
+
+    Returned by :meth:`EnvironmentCache.lease_for`.  Use it as a context
+    manager or call :meth:`release` explicitly.  It owns a marker file
+    ``<entry>/inuse/<pid>-<token>`` whose mtime is refreshed every
+    ``lease_heartbeat`` seconds by a daemon thread while the lease is held.
+    """
+
+    def __init__(self, cache: EnvironmentCache, entry_dir: str, interpreter: str) -> None:
+        self._cache = cache
+        self._entry_dir = entry_dir
+        self._interpreter = interpreter
+        self._token = uuid.uuid4().hex
+        self._marker = os.path.join(entry_dir, _INUSE_DIR, f"{os.getpid()}-{self._token}")
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._attached = False
+        self._released = False
+
+    @property
+    def interpreter(self) -> str:
+        """Absolute path of the leased interpreter."""
+        return self._interpreter
+
+    @property
+    def entry_dir(self) -> str:
+        """Absolute path of the leased cache entry directory."""
+        return self._entry_dir
+
+    def __enter__(self) -> Lease:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.release()
+
+    def _attach(self) -> None:
+        """Create the marker and start the heartbeat (caller holds the lock)."""
+        if self._attached or self._released:
+            return
+        inuse = os.path.join(self._entry_dir, _INUSE_DIR)
+        os.makedirs(inuse, mode=0o700, exist_ok=True)
+        payload = json.dumps(
+            {
+                "pid": os.getpid(),
+                "host": _hostname(),
+                "token": self._token,
+                "created": self._cache._time(),
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        if os.name != "posix":
+            flags |= getattr(os, "O_BINARY", 0)
+        fd = os.open(self._marker, flags, 0o600)
+        try:
+            if os.name == "posix":
+                os.fchmod(fd, 0o600)
+            os.write(fd, payload)
+        finally:
+            os.close(fd)
+        self._attached = True
+        thread = threading.Thread(
+            target=self._heartbeat,
+            name=f"codecell-lease-{self._token[:8]}",
+            daemon=True,
+        )
+        self._thread = thread
+        thread.start()
+
+    def _heartbeat(self) -> None:
+        interval = self._cache._lease_heartbeat
+        while not self._stop.wait(interval):
+            try:
+                os.utime(self._marker, None)
+            except OSError:
+                return
+
+    def release(self) -> None:
+        """Stop the heartbeat and remove the marker.  Idempotent."""
+        if self._released:
+            return
+        self._released = True
+        self._stop.set()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            join_timeout = max(1.0, min(self._cache._lease_heartbeat * 2.0, 5.0))
+            thread.join(timeout=join_timeout)
+        with contextlib.suppress(OSError):
+            os.unlink(self._marker)
+        with contextlib.suppress(OSError):
+            os.rmdir(os.path.join(self._entry_dir, _INUSE_DIR))
+
+
 class EnvironmentCache:
     """Owns the cache directory and the provisioned environments.
 
@@ -589,6 +723,8 @@ class EnvironmentCache:
         wheel_source: WheelSource | None = None,
         command_runner: CommandRunner | None = None,
         lock_stale_seconds: float = 600.0,
+        lease_heartbeat: float = 30.0,
+        lease_stale_seconds: float = 180.0,
     ) -> None:
         if not isinstance(config, DepsConfig):
             raise TypeError("config must be a DepsConfig")
@@ -596,6 +732,8 @@ class EnvironmentCache:
         self._time = time_fn
         self._runner: CommandRunner = command_runner or _default_command_runner
         self._lock_stale_seconds = float(lock_stale_seconds)
+        self._lease_heartbeat = max(0.001, float(lease_heartbeat))
+        self._lease_stale_seconds = float(lease_stale_seconds)
         root = config.cache_dir if config.cache_dir else default_cache_root()
         self._root = os.path.abspath(os.path.expanduser(root))
         _prepare_root(self._root)
@@ -639,6 +777,53 @@ class EnvironmentCache:
         return (now - last_used) > self._config.entry_idle_ttl or (
             now - created
         ) > self._config.cache_ttl
+
+    def _lease_marker_is_live(self, marker: str, now: float) -> bool:
+        try:
+            info = os.lstat(marker)
+        except OSError:
+            return False
+        if not stat.S_ISREG(info.st_mode):
+            return False
+        age = now - info.st_mtime
+        if age <= self._lease_stale_seconds:
+            return True
+        try:
+            data = json.loads(_read_bytes(marker).decode("utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        host = data.get("host")
+        pid = data.get("pid")
+        if (
+            isinstance(host, str)
+            and host == _hostname()
+            and isinstance(pid, int)
+            and not isinstance(pid, bool)
+        ):
+            return _pid_is_alive(pid) is True
+        return False
+
+    def _entry_has_live_lease(self, entry_dir: str, now: float) -> bool:
+        inuse = os.path.join(entry_dir, _INUSE_DIR)
+        try:
+            names = os.listdir(inuse)
+        except OSError:
+            return False
+        live = False
+        for name in names:
+            marker = os.path.join(inuse, name)
+            if self._lease_marker_is_live(marker, now):
+                live = True
+                continue
+            if os.path.islink(marker) or os.path.isfile(marker):
+                with contextlib.suppress(OSError):
+                    os.unlink(marker)
+        if not live:
+            with contextlib.suppress(OSError):
+                os.rmdir(inuse)
+        return live
 
     def _require_offline_wheels(self, resolved: ResolvedSet) -> None:
         wheelhouse = self._config.wheelhouse
@@ -904,11 +1089,71 @@ class EnvironmentCache:
         updated["last_used"] = self._time()
         _write_manifest(entry_dir, updated)
 
+    def _ensure_entry(self, resolved: ResolvedSet, *, lease: Lease | None = None) -> str:
+        key_inputs = _key_inputs(resolved)
+        key = _cache_key(key_inputs)
+        entry_dir = self._entry_dir(key)
+        interp_rel = _interpreter_relpath()
+        interpreter = os.path.join(entry_dir, *interp_rel.split("/"))
+        self.sweep()
+        deadline = time.monotonic() + self._lock_wait_timeout()
+        lock = self._new_lock(key)
+        if not lock.acquire(max(0.0, deadline - time.monotonic())):
+            raise DependencyError(
+                f"timed out waiting for cache lock for {key}",
+                reason="cache-lock-timeout",
+            )
+        try:
+            now = self._time()
+            manifest = _read_manifest(entry_dir)
+            leased = self._entry_has_live_lease(entry_dir, now)
+            valid = (
+                manifest is not None and manifest.get("key") == key and os.path.isfile(interpreter)
+            )
+            if valid and (leased or not self._is_expired(manifest, now)):
+                self._touch(entry_dir, manifest)
+                if lease is not None:
+                    lease._attach()
+                return interpreter
+            if leased and os.path.lexists(entry_dir):
+                raise DependencyError(
+                    f"cache entry {key} is leased by an active run and cannot be rebuilt",
+                    reason="entry-leased",
+                )
+            if os.path.lexists(entry_dir):
+                _remove_entry(entry_dir)
+            if self._config.offline:
+                self._require_offline_wheels(resolved)
+            self._build_and_install(key, key_inputs, resolved, entry_dir, interp_rel)
+            if lease is not None:
+                lease._attach()
+            return interpreter
+        finally:
+            lock.release()
+
     def interpreter_for(self, resolved: ResolvedSet) -> str:
         """Return the path of a Python interpreter with *resolved* installed.
 
         Provisions a disposable venv on a cache miss (wheel-only), reuses a
-        cached one on a hit.
+        cached one on a hit.  This method takes no lease: the entry can be
+        evicted after the call returns, so use :meth:`lease_for` when user
+        code will keep using the interpreter.
+
+        Raises:
+            OfflineMiss: Offline mode is on and the environment is not cached.
+            BudgetExceeded: A provisioning budget was exceeded.
+        """
+        return self._ensure_entry(resolved)
+
+    def lease_for(self, resolved: ResolvedSet) -> Lease:
+        """Provision or reuse an entry and hold a lease on it.
+
+        Returns a :class:`Lease` context manager whose ``interpreter``
+        attribute is the interpreter path.  The lease writes an
+        ``<entry>/inuse/<pid>-<token>`` marker and refreshes it from a daemon
+        heartbeat thread until the lease exits or :meth:`Lease.release` is
+        called.  Sweep, the hit-path expiry rebuild and size-cap eviction skip
+        entries with a live lease.
 
         Raises:
             OfflineMiss: Offline mode is on and the environment is not cached.
@@ -919,32 +1164,9 @@ class EnvironmentCache:
         entry_dir = self._entry_dir(key)
         interp_rel = _interpreter_relpath()
         interpreter = os.path.join(entry_dir, *interp_rel.split("/"))
-        self.sweep()
-        lock = self._new_lock(key)
-        if not lock.acquire(self._lock_wait_timeout()):
-            raise DependencyError(
-                f"timed out waiting for cache lock for {key}",
-                reason="cache-lock-timeout",
-            )
-        try:
-            now = self._time()
-            manifest = _read_manifest(entry_dir)
-            if (
-                manifest is not None
-                and manifest.get("key") == key
-                and os.path.isfile(interpreter)
-                and not self._is_expired(manifest, now)
-            ):
-                self._touch(entry_dir, manifest)
-                return interpreter
-            if os.path.lexists(entry_dir):
-                _remove_entry(entry_dir)
-            if self._config.offline:
-                self._require_offline_wheels(resolved)
-            self._build_and_install(key, key_inputs, resolved, entry_dir, interp_rel)
-            return interpreter
-        finally:
-            lock.release()
+        lease = Lease(self, entry_dir, interpreter)
+        self._ensure_entry(resolved, lease=lease)
+        return lease
 
     def sweep(self, *, force: bool = False) -> int:
         """Evict expired entries; return the number removed.
@@ -968,7 +1190,7 @@ class EnvironmentCache:
         except OSError:
             names = []
         removed = 0
-        survivors: list[tuple[str, str, int, float]] = []
+        survivors: list[tuple[str, str, int, float, bool]] = []
         busy_paths: list[str] = []
         for name in names:
             entry_dir = os.path.join(envs_dir, name)
@@ -980,7 +1202,8 @@ class EnvironmentCache:
                 continue
             try:
                 manifest = _read_manifest(entry_dir)
-                if (
+                leased = self._entry_has_live_lease(entry_dir, now)
+                if not leased and (
                     manifest is None
                     or manifest.get("key") != name
                     or self._is_expired(manifest, now)
@@ -992,7 +1215,8 @@ class EnvironmentCache:
                         size = _dir_size(entry_dir)
                     except OSError:
                         size = 0
-                    survivors.append((name, entry_dir, size, float(manifest["last_used"])))
+                    last_used = float(manifest["last_used"]) if manifest is not None else 0.0
+                    survivors.append((name, entry_dir, size, last_used, leased))
             finally:
                 lock.release()
         limit = self._config.cache_max_bytes
@@ -1000,14 +1224,18 @@ class EnvironmentCache:
         total += sum(_dir_size(path) for path in busy_paths)
         if total > limit:
             survivors.sort(key=lambda item: (item[3], item[0]))
-            for name, entry_dir, size, _last_used in survivors:
+            for name, entry_dir, size, _last_used, leased in survivors:
                 if total <= limit:
                     break
+                if leased:
+                    continue
                 lock = self._new_lock(name)
                 if not lock.acquire(0.0):
                     continue
                 try:
                     if os.path.isdir(entry_dir) and not os.path.islink(entry_dir):
+                        if self._entry_has_live_lease(entry_dir, self._time()):
+                            continue
                         _remove_entry(entry_dir)
                         removed += 1
                         total -= size

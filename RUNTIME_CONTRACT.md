@@ -455,6 +455,7 @@ interpreter or its site-packages.
 - Key: SHA-256 of implementation, Python version, platform tag and
   `ResolvedSet.spec_hash()`.
 - Layout: `<root>/envs/<key>/venv/`, `<root>/envs/<key>/manifest.json`,
+  `<root>/envs/<key>/inuse/<pid>-<token>` (transient lease markers),
   `<root>/locks/<key>.lock`, `<root>/tmp/build-*/`, `<root>/last_sweep`.
 - On POSIX the root must be a real directory (not a symlink), owned by the
   effective uid, and not group- or world-writable (`st_mode & 0o022 == 0`).
@@ -519,7 +520,29 @@ text plus a `symlink` field. Module #47 verifies this list for
 - `sweep(force=False)` is synchronous and runs at construction and before
   provisioning, throttled by `<root>/last_sweep` to at most once per
   `sweep_interval`; `force=True` bypasses the throttle for tests. There is no
-  background thread. The clock is injectable (`time_fn`, default `time.time`).
+  background thread other than lease heartbeats. The clock is injectable
+  (`time_fn`, default `time.time`).
+
+### Leases
+
+- The per-key lock is released before user code runs, so `lease_for(resolved)`
+  returns a `Lease` context manager object whose `interpreter` attribute is
+  the interpreter path. On entry it writes `<entry>/inuse/<pid>-<token>` and
+  starts a daemon heartbeat thread that touches the marker mtime every
+  `lease_heartbeat` seconds (constructor keyword, default 30). `__enter__`
+  returns the lease; `__exit__` and `release()` (idempotent) stop and join the
+  thread and remove the marker.
+- A marker is stale when it is older than `lease_stale_seconds` (constructor
+  keyword, default 180) and either its recorded pid is dead on the same host
+  or it has no verifiable live local pid (no heartbeat). Stale markers are
+  pruned. Leases are not recorded in `manifest.json`.
+- Sweep, the hit-path expiry rebuild and size-cap eviction never remove an
+  entry with a live lease. An expired but leased entry is reused as-is and
+  evicted only after the lease ends; a corrupt/missing entry that is leased
+  raises `DependencyError` (`reason="entry-leased"`) instead of being rebuilt.
+- `interpreter_for(resolved)` provisions or reuses an entry and takes no
+  lease; the entry can be evicted after it returns. Use `lease_for` while user
+  code needs the interpreter.
 
 ### Platform verification status
 

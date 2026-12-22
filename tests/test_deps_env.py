@@ -572,3 +572,169 @@ def test_concurrent_provisioning_builds_once(tmp_path: Path) -> None:
     assert results[0] == results[1]
     assert source.calls == 1
     assert len(list((Path(cache.cache_root) / "envs").iterdir())) == 1
+
+
+def _only_entry(cache: EnvironmentCache) -> Path:
+    entries = list((Path(cache.cache_root) / "envs").iterdir())
+    assert len(entries) == 1
+    return entries[0]
+
+
+def _dead_pid() -> int:
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait(timeout=30)
+    return proc.pid
+
+
+def test_lease_blocks_sweep_and_hit_path_rebuild_until_released(tmp_path: Path) -> None:
+    wheelhouse = tmp_path / "wheels"
+    wheel = _make_wheel(wheelhouse)
+    clock = FakeClock()
+    cache = EnvironmentCache(
+        _config(tmp_path / "cache", wheelhouse=str(wheelhouse)), time_fn=clock
+    )
+    resolved = _resolved(wheel)
+    with cache.lease_for(resolved) as lease:
+        interpreter = lease.interpreter
+        assert os.path.isfile(interpreter)
+        entry = _only_entry(cache)
+        assert entry == Path(lease.entry_dir)
+        markers = list((entry / "inuse").iterdir())
+        assert len(markers) == 1
+        assert markers[0].name.startswith(f"{os.getpid()}-")
+        clock.advance(8 * 24 * 3600)
+        assert cache.sweep(force=True) == 0
+        assert entry.exists()
+        assert cache.interpreter_for(resolved) == interpreter
+        assert entry.exists()
+    assert not (entry / "inuse").exists()
+    assert cache.sweep(force=True) == 1
+    assert not entry.exists()
+
+
+def test_lease_blocks_size_cap_eviction(tmp_path: Path) -> None:
+    wheelhouse = tmp_path / "wheels"
+    wheel_a = _make_wheel(wheelhouse, name="mymod", version="1.0.0")
+    wheel_b = _make_wheel(wheelhouse, name="mymod", version="2.0.0")
+    clock = FakeClock()
+    cache_root = tmp_path / "cache"
+    cache = EnvironmentCache(
+        _config(cache_root, wheelhouse=str(wheelhouse)),
+        time_fn=clock,
+        lease_heartbeat=0.02,
+    )
+    with cache.lease_for(_resolved(wheel_a)) as lease:
+        entry_a = Path(lease.entry_dir)
+        clock.advance(60)
+        cache.interpreter_for(_resolved(wheel_b))
+        envs = Path(cache.cache_root) / "envs"
+        assert entry_a.exists()
+        assert len(list(envs.iterdir())) == 2
+        clock.advance(4000)
+        EnvironmentCache(
+            _config(cache_root, wheelhouse=str(wheelhouse), cache_max_bytes=1),
+            time_fn=clock,
+        )
+        assert entry_a.exists()
+        assert list(envs.iterdir()) == [entry_a]
+
+
+def test_lease_heartbeat_touches_marker_and_thread_stops_on_release(tmp_path: Path) -> None:
+    wheelhouse = tmp_path / "wheels"
+    wheel = _make_wheel(wheelhouse)
+    cache = EnvironmentCache(
+        _config(tmp_path / "cache", wheelhouse=str(wheelhouse)),
+        time_fn=FakeClock(),
+        lease_heartbeat=0.01,
+    )
+    before = {thread.ident for thread in threading.enumerate()}
+    lease = cache.lease_for(_resolved(wheel))
+    marker = next((Path(lease.entry_dir) / "inuse").iterdir())
+    try:
+        os.utime(marker, (1.0, 1.0))
+        deadline = time.monotonic() + 5.0
+        while os.stat(marker).st_mtime <= 1.0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert os.stat(marker).st_mtime > 1.0
+        names = [
+            thread.name
+            for thread in threading.enumerate()
+            if thread.name.startswith("codecell-lease-")
+        ]
+        assert len(names) == 1
+    finally:
+        lease.release()
+    lease.release()  # idempotent
+    assert not marker.exists()
+    remaining = [
+        thread
+        for thread in threading.enumerate()
+        if thread.name.startswith("codecell-lease-") and thread.ident not in before
+    ]
+    assert remaining == []
+
+
+def test_stale_lease_is_ignored_by_sweep(tmp_path: Path) -> None:
+    wheelhouse = tmp_path / "wheels"
+    wheel = _make_wheel(wheelhouse)
+    clock = FakeClock()
+    cache = EnvironmentCache(
+        _config(
+            tmp_path / "cache",
+            wheelhouse=str(wheelhouse),
+            entry_idle_ttl=1.0,
+        ),
+        time_fn=clock,
+        lease_stale_seconds=180.0,
+    )
+    resolved = _resolved(wheel)
+    cache.interpreter_for(resolved)
+    entry = _only_entry(cache)
+    dead = _dead_pid()
+    inuse = entry / "inuse"
+    inuse.mkdir(mode=0o700)
+    marker = inuse / f"{dead}-deadbeef"
+    marker.write_text(
+        json.dumps(
+            {
+                "pid": dead,
+                "host": socket.gethostname(),
+                "token": "deadbeef",
+                "created": clock.now,
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.utime(marker, (clock.now - 10.0, clock.now - 10.0))
+    clock.advance(5.0)
+    assert cache.sweep(force=True) == 0
+    assert entry.exists()
+    clock.advance(200.0)
+    assert cache.sweep(force=True) == 1
+    assert not entry.exists()
+
+
+def test_stale_lease_without_local_pid_is_ignored(tmp_path: Path) -> None:
+    wheelhouse = tmp_path / "wheels"
+    wheel = _make_wheel(wheelhouse)
+    clock = FakeClock()
+    cache = EnvironmentCache(
+        _config(tmp_path / "cache", wheelhouse=str(wheelhouse), entry_idle_ttl=1.0),
+        time_fn=clock,
+        lease_stale_seconds=180.0,
+    )
+    resolved = _resolved(wheel)
+    with cache.lease_for(resolved):
+        entry = _only_entry(cache)
+        (entry / "inuse").mkdir(exist_ok=True)
+        marker = entry / "inuse" / "other-host"
+        marker.write_text(
+            json.dumps({"pid": os.getpid(), "host": "another-host", "token": "x"}),
+            encoding="utf-8",
+        )
+        clock.advance(5.0)
+        assert cache.sweep(force=True) == 0
+        os.utime(marker, (clock.now - 200.0, clock.now - 200.0))
+        clock.advance(1.0)
+    assert cache.sweep(force=True) == 1
+    assert not entry.exists()
