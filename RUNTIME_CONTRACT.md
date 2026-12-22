@@ -433,7 +433,6 @@ side reaches across the wire.
 |---|---|---|
 | Frame integrity across a shared interpreter | #21 | Implemented: supervisor/executor split, data-only internal channel, host frames built only by the supervisor, Linux non-dumpable (supervisor, executor, and calling parent during `execute()`), Windows Job Object with fallback, bounded supervisor queues. Residual same-uid kill/parent-proc after restore, non-Linux dumpable gaps, and Windows Job Object API failure are documented in §3 |
 
-<<<<<<< HEAD
 ## 10. Dependency environments (epic #43, #45)
 
 This section covers `codecell._deps_env` (`EnvironmentCache`). It does not
@@ -598,7 +597,7 @@ recording them in the manifest. macOS and Windows behaviour is written but
 `verify-published`. The resolver (#44), sealed config loading and integrity
 verification (#47), and the networked wheel source are wired in their own
 issues.
-=======
+
 ## 12. Dependency environment description (#46)
 
 `codecell._deps_describe` renders the execution environment from the running
@@ -664,4 +663,3 @@ requested:
   pywin32>=300 -> (skipped: marker sys_platform == ?win32?)
 transitive: idna==3.7 (idna-3.7-py3-none-any.whl)
 ```
->>>>>>> origin/master
