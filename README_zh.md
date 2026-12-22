@@ -144,6 +144,23 @@ result = runtime.execute(
 - 在准备环境之前，codecell 会根据已安装 wheel 的 `RECORD` 校验自身包文件（`verify_codecell_files(allow_unverified=True)`）。校验不一致会直接失败；可编辑安装或源码安装无法校验时每个进程发出一次 `RuntimeWarning` 并继续。
 - 只描述不安装：`describe_environment(dependencies=None, *, kind="requirements", extra=None)` 返回解释器信息；提供清单时还会返回解析出的 wheel 集合（紧凑版本是 `describe_for_tool_description`）。离线描述读取清单索引或从已配置的 wheelhouse 解析，绝不会创建环境。`describe_for_tool_description` 会在任何解析工作之前校验 `max_chars`。
 
+## 准入控制与并发限制
+
+`execute()` 受进程级的部署期准入门控约束。门控限制并发执行和依赖环境准备的数量，并在创建任何进程、租约或缓存条目前，根据低成本载荷估算预留加权容量。
+
+```python
+from codecell import AdmissionRejected, configure_admission
+
+configure_admission(max_concurrent=2, max_queued=4, wait_timeout=2.0)
+```
+
+- `configure_admission(**overrides)` 每个进程只能调用一次，固定一个不可变的 `AdmissionConfig`；第二次调用会抛出 `ConfigurationSealedError`（同时是 `DependencyError` 和 `RuntimeError`）。`get_admission_config()` 返回该配置。两者都未调用时，第一次执行会从一次环境快照加载默认值并固定，之后环境变量的修改不会生效。
+- 默认值：`max_concurrent=4`、`max_queued=0`（满时直接拒绝，不排队）、`wait_timeout=0.0` 秒、`capacity_units=64.0`、`max_provision=1`、`base_units=1.0`、代码 `0.01` 单位/KiB、标准输入 `0.02` 单位/KiB、解析出的依赖 `0.5` 单位/包、超时 `0.005` 单位/秒；实测墙钟 `0.05` 单位/秒、CPU `1.0` 单位/秒、峰值 RSS `0.25` 单位/MiB；`ewma_alpha=0.25`。
+- 环境变量（只读取一次；显式参数优先）：`CODECELL_MAX_CONCURRENT`、`CODECELL_MAX_QUEUED`、`CODECELL_ADMISSION_WAIT_TIMEOUT`、`CODECELL_ADMISSION_CAPACITY_UNITS`、`CODECELL_ADMISSION_MAX_PROVISION`、`CODECELL_ADMISSION_BASE_UNITS`、`CODECELL_ADMISSION_CODE_UNITS_PER_KIB`、`CODECELL_ADMISSION_STDIN_UNITS_PER_KIB`、`CODECELL_ADMISSION_DEP_UNITS_PER_PACKAGE`、`CODECELL_ADMISSION_TIMEOUT_UNITS_PER_SECOND`、`CODECELL_ADMISSION_CPU_UNITS_PER_SECOND`、`CODECELL_ADMISSION_WALL_UNITS_PER_SECOND`、`CODECELL_ADMISSION_RSS_UNITS_PER_MIB`、`CODECELL_ADMISSION_EWMA_ALPHA`。
+- 被拒绝时抛出 `AdmissionRejected`（可 pickle 的 `RuntimeError` 子类），带有 `.reason`（`"budget"`、`"concurrency"`、`"capacity"`、`"queue_full"`、`"timeout"` 或 `"provisioning"`）和 `.estimated_units`。准入或依赖准备被拒绝的调用不会启动进程、不会创建工作目录、不会获取租约，也不会写入缓存条目。该门控同时作用于 `SubprocessRuntime` 和 `IpcSubprocessRuntime`（supervisor 与 executor 合计为一次执行），并通过 `max_provision` 单独限制依赖环境准备并发。非有限或溢出的载荷估算（例如极大的有限超时乘以较大的每秒权重）会以 `reason="budget"` 拒绝，绝不会被当作零成本估算。较高的 EWMA 系数会把预留限制在 `capacity_units`，不会让某个工作负载类别被永久拒绝。
+- 每次执行完成之后（启动前的失败不计入），墙钟时间、子进程 CPU 时间和峰值 RSS（尽力而为：通过 `resource.getrusage(RUSAGE_CHILDREN)` 取得，基线在依赖准备之后、启动子进程之前重置，因此排除依赖准备子进程；并发执行时是近似值，其他平台回退为仅墙钟时间）会更新按工作负载类别（`plain` 与 `dependencies`）区分的 EWMA，使之后的预留估算自适应，并退还多预留的容量。测量失败绝不会导致 `execute()` 失败。
+- 准入控制是提示性的，不是资源限制：内存、CPU、磁盘和进程数仍只受操作系统和 rlimits（#30）约束；`timeout` 是唯一的终止时限。在 IPC 工具回调中嵌套调用 `execute()` 会被视为一次新的准入请求，需要额外槽位，可能被拒绝。详细说明见 `RUNTIME_CONTRACT.md` 第 15 节和 `THREAT_MODEL.md` 第 13 节。
+
 ## API
 
 ### `SubprocessRuntime(validator)`

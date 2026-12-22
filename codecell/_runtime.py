@@ -25,6 +25,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
+from ._admission import acquire_execution, acquire_provisioning
 from ._deps_runtime import (
     lease_dependency_environment,
     parse_dependency_manifest,
@@ -197,11 +198,16 @@ def _prepare_context(
     cwd: str | os.PathLike[str] | None,
     workspace: str | os.PathLike[str] | None,
     stdin: str | bytes | bytearray | memoryview | None,
+    *,
+    create_workspace: bool = True,
 ) -> tuple[dict[str, str], str | None, bytes | None]:
     """Validate every execution-context option, then create the workspace.
 
     All checks run first and have no side effects, so a rejected call leaves
-    nothing behind; the workspace directory is created last.
+    nothing behind; the workspace directory is created last unless
+    ``create_workspace=False`` (the runtime calls :func:`_create_workspace`
+    after admission control accepts the call and, when dependencies are
+    requested, after the provisioning permit is acquired).
 
     Returns:
         ``(child_env, child_cwd, stdin_bytes)``.
@@ -209,7 +215,7 @@ def _prepare_context(
     child_env = _resolve_env(env)
     child_cwd, create = _resolve_cwd(cwd, workspace)
     stdin_bytes = _encode_stdin(stdin)
-    if create:
+    if create and create_workspace:
         assert child_cwd is not None
         _create_workspace(child_cwd)
     return child_env, child_cwd, stdin_bytes
@@ -973,6 +979,11 @@ class BaseRuntime(ABC):
         Returns:
             A :class:`CodeResult` with captured stdout, stderr, and
             exit information.
+
+        Raises:
+            AdmissionRejected: If process-wide admission control refuses the
+                call before any process, lease, or cache entry is created.
+                See :func:`codecell.configure_admission`.
         """
         ...
 
@@ -1059,6 +1070,8 @@ class SubprocessRuntime(BaseRuntime):
                 integrity check fails.
             OfflineMiss: In offline mode when no cached environment (or
                 configured wheelhouse) provides the manifest's wheels.
+            AdmissionRejected: If process-wide admission control refuses the
+                call before spawning a process or provisioning dependencies.
             NotImplementedError: If ``namespace`` is passed or
                 ``dependencies`` is used with a non-Python validator.
         """
@@ -1086,130 +1099,149 @@ class SubprocessRuntime(BaseRuntime):
         if requirements is not None:
             _validate_dependency_validator(self._validator)
 
-        resolved_env, child_cwd, stdin_bytes = _prepare_context(env, cwd, workspace, stdin)
-
-        lease = None
-        if requirements is not None:
-            assert dependencies is not None
-            lease = lease_dependency_environment(
-                dependencies,
-                kind=dependencies_kind,
-                extra=dependencies_extra,
-                requirements=requirements,
-            )
-
+        resolved_env, child_cwd, stdin_bytes = _prepare_context(
+            env, cwd, workspace, stdin, create_workspace=False
+        )
+        admission = acquire_execution(
+            code=code,
+            stdin_bytes=stdin_bytes,
+            dependency_count=len(requirements) if requirements is not None else 0,
+            timeout=timeout,
+        )
+        executed = False
         try:
-            argv = (
-                _dependency_interpreter_argv(self._validator, lease.interpreter, code)
-                if lease is not None
-                else [*self._validator.interpreter, code]
-            )
-            spawned = _posix_spawn_session(
-                argv, env=resolved_env, cwd=child_cwd, stdin_data=stdin_bytes
-            )
-            popen: subprocess.Popen[Any] | None = None
-            if spawned is not None:
-                proc: Any = spawned
-            else:
-                popen = subprocess.Popen(
-                    argv,
-                    stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    env=resolved_env,
-                    cwd=child_cwd,
-                    **_spawn_kwargs(),
-                )
-                proc = popen
+            lease = None
+            if requirements is not None:
+                assert dependencies is not None
+                with acquire_provisioning():
+                    if workspace is not None:
+                        assert child_cwd is not None
+                        _create_workspace(child_cwd)
+                    lease = lease_dependency_environment(
+                        dependencies,
+                        kind=dependencies_kind,
+                        extra=dependencies_extra,
+                        requirements=requirements,
+                    )
+            elif workspace is not None:
+                assert child_cwd is not None
+                _create_workspace(child_cwd)
 
-            # The child exists from here on: any failure below must still kill
-            # its group and close every descriptor, so all setup is inside the try.
-            stdout_fd: int | None = None
-            stderr_fd: int | None = None
-            stdin_fd: int | None = None
-            out: _PipeDrain | None = None
-            err: _PipeDrain | None = None
-            writer: _StdinWriter | None = None
-            pidfd: int | None = None
-            timed_out = False
             try:
+                admission.begin_execution()
+                argv = (
+                    _dependency_interpreter_argv(self._validator, lease.interpreter, code)
+                    if lease is not None
+                    else [*self._validator.interpreter, code]
+                )
+                spawned = _posix_spawn_session(
+                    argv, env=resolved_env, cwd=child_cwd, stdin_data=stdin_bytes
+                )
+                popen: subprocess.Popen[Any] | None = None
                 if spawned is not None:
-                    stdout_fd = spawned.stdout_fd
-                    stderr_fd = spawned.stderr_fd
-                    stdin_fd = spawned.stdin_fd
+                    proc: Any = spawned
                 else:
-                    assert popen is not None
-                    assert popen.stdout is not None and popen.stderr is not None
+                    popen = subprocess.Popen(
+                        argv,
+                        stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        env=resolved_env,
+                        cwd=child_cwd,
+                        **_spawn_kwargs(),
+                    )
+                    proc = popen
+                executed = True
+
+                # The child exists from here on: any failure below must still kill
+                # its group and close every descriptor, so all setup is inside the try.
+                stdout_fd: int | None = None
+                stderr_fd: int | None = None
+                stdin_fd: int | None = None
+                out: _PipeDrain | None = None
+                err: _PipeDrain | None = None
+                writer: _StdinWriter | None = None
+                pidfd: int | None = None
+                timed_out = False
+                try:
+                    if spawned is not None:
+                        stdout_fd = spawned.stdout_fd
+                        stderr_fd = spawned.stderr_fd
+                        stdin_fd = spawned.stdin_fd
+                    else:
+                        assert popen is not None
+                        assert popen.stdout is not None and popen.stderr is not None
+                        if stdin_bytes is not None:
+                            assert popen.stdin is not None
+                            stdin_fd = os.dup(popen.stdin.fileno())
+                            popen.stdin.close()
+                    pidfd = _pin_pidfd(proc.pid)
+                    if isinstance(proc, _PosixSpawnedProcess):
+                        proc.start_waiter()
+                    if popen is not None:
+                        # Stream sources: the drain closes each stream exactly once.
+                        out = _PipeDrain(popen.stdout, name="codecell-stdout-drain")
+                        err = _PipeDrain(popen.stderr, name="codecell-stderr-drain")
+                    else:
+                        assert stdout_fd is not None and stderr_fd is not None
+                        out = _PipeDrain(stdout_fd, name="codecell-stdout-drain")
+                        err = _PipeDrain(stderr_fd, name="codecell-stderr-drain")
+                    out.start()
+                    err.start()
                     if stdin_bytes is not None:
-                        assert popen.stdin is not None
-                        stdin_fd = os.dup(popen.stdin.fileno())
-                        popen.stdin.close()
-                pidfd = _pin_pidfd(proc.pid)
-                if isinstance(proc, _PosixSpawnedProcess):
-                    proc.start_waiter()
-                if popen is not None:
-                    # Stream sources: the drain closes each stream exactly once.
-                    out = _PipeDrain(popen.stdout, name="codecell-stdout-drain")
-                    err = _PipeDrain(popen.stderr, name="codecell-stderr-drain")
-                else:
-                    assert stdout_fd is not None and stderr_fd is not None
-                    out = _PipeDrain(stdout_fd, name="codecell-stdout-drain")
-                    err = _PipeDrain(stderr_fd, name="codecell-stderr-drain")
-                out.start()
-                err.start()
-                if stdin_bytes is not None:
-                    assert stdin_fd is not None
-                    writer = _StdinWriter(stdin_fd, stdin_bytes)
-                    stdin_fd = None  # the writer owns it now, also if start() fails
-                    writer.start()
-                try:
-                    proc.wait(timeout=timeout)
-                except subprocess.TimeoutExpired:
-                    timed_out = True
-            finally:
-                try:
+                        assert stdin_fd is not None
+                        writer = _StdinWriter(stdin_fd, stdin_bytes)
+                        stdin_fd = None  # the writer owns it now, also if start() fails
+                        writer.start()
                     try:
-                        if isinstance(proc, _PosixSpawnedProcess):
-                            proc.start_waiter()  # no-op when already running
-                        _terminate_group(proc)
-                    finally:
-                        if writer is not None:
-                            writer.stop_and_join(_DRAIN_JOIN_SECONDS)
-                        _close_fd(stdin_fd)  # never handed to a writer
-                        drains = [drain for drain in (out, err) if drain is not None]
-                        for drain in drains:
-                            drain.join(_DRAIN_GRACE_SECONDS)
-                        for drain in drains:
-                            drain.stop()
-                        for drain in drains:
-                            drain.join(_DRAIN_JOIN_SECONDS)
-                            drain.close()
-                        if out is None:
-                            _close_fd(stdout_fd)
-                        if err is None:
-                            _close_fd(stderr_fd)
-                        if popen is not None:
-                            for stream in (popen.stdin, popen.stdout, popen.stderr):
-                                if stream is not None:
-                                    with contextlib.suppress(Exception):
-                                        stream.close()
+                        proc.wait(timeout=timeout)
+                    except subprocess.TimeoutExpired:
+                        timed_out = True
                 finally:
-                    _close_fd(pidfd)
+                    try:
+                        try:
+                            if isinstance(proc, _PosixSpawnedProcess):
+                                proc.start_waiter()  # no-op when already running
+                            _terminate_group(proc)
+                        finally:
+                            if writer is not None:
+                                writer.stop_and_join(_DRAIN_JOIN_SECONDS)
+                            _close_fd(stdin_fd)  # never handed to a writer
+                            drains = [drain for drain in (out, err) if drain is not None]
+                            for drain in drains:
+                                drain.join(_DRAIN_GRACE_SECONDS)
+                            for drain in drains:
+                                drain.stop()
+                            for drain in drains:
+                                drain.join(_DRAIN_JOIN_SECONDS)
+                                drain.close()
+                            if out is None:
+                                _close_fd(stdout_fd)
+                            if err is None:
+                                _close_fd(stderr_fd)
+                            if popen is not None:
+                                for stream in (popen.stdin, popen.stdout, popen.stderr):
+                                    if stream is not None:
+                                        with contextlib.suppress(Exception):
+                                            stream.close()
+                    finally:
+                        _close_fd(pidfd)
 
-            assert out is not None and err is not None
-            stdout = out.text()
-            stderr = err.text()
-            return_code = -1 if timed_out else int(proc.returncode)
-            return CodeResult(
-                stdout=stdout,
-                stderr=stderr,
-                return_code=return_code,
-                timed_out=timed_out,
-            )
-
+                assert out is not None and err is not None
+                stdout = out.text()
+                stderr = err.text()
+                return_code = -1 if timed_out else int(proc.returncode)
+                return CodeResult(
+                    stdout=stdout,
+                    stderr=stderr,
+                    return_code=return_code,
+                    timed_out=timed_out,
+                )
+            finally:
+                if lease is not None:
+                    lease.release()
         finally:
-            if lease is not None:
-                lease.release()
+            admission.release(runtime="subprocess", measured=executed)
 
 
 def _codec_failure_reply(line: str, exc: CodecError) -> str | None:
@@ -1592,6 +1624,8 @@ class IpcSubprocessRuntime(BaseRuntime):
                 integrity check fails.
             OfflineMiss: In offline mode when no cached environment (or
                 configured wheelhouse) provides the manifest's wheels.
+            AdmissionRejected: If process-wide admission control refuses the
+                call before spawning a process or provisioning dependencies.
             NotImplementedError: If namespace is passed for non-Python, or
                 ``dependencies`` is used with a non-Python validator.
         """
@@ -1624,7 +1658,9 @@ class IpcSubprocessRuntime(BaseRuntime):
         if requirements is not None:
             _validate_dependency_validator(self._validator)
 
-        resolved_env, child_cwd, stdin_bytes = _prepare_context(env, cwd, workspace, stdin)
+        resolved_env, child_cwd, stdin_bytes = _prepare_context(
+            env, cwd, workspace, stdin, create_workspace=False
+        )
         stdin_b64 = (
             base64.b64encode(stdin_bytes).decode("ascii") if stdin_bytes is not None else None
         )
@@ -1635,97 +1671,116 @@ class IpcSubprocessRuntime(BaseRuntime):
             for name, fn in namespace.items():
                 tool_docs[name] = getattr(fn, "__doc__", None)
 
-        lease = None
-        if requirements is not None:
-            assert dependencies is not None
-            lease = lease_dependency_environment(
-                dependencies,
-                kind=dependencies_kind,
-                extra=dependencies_extra,
-                requirements=requirements,
-            )
-
+        admission = acquire_execution(
+            code=code,
+            stdin_bytes=stdin_bytes,
+            dependency_count=len(requirements) if requirements is not None else 0,
+            timeout=timeout,
+        )
+        executed = False
         try:
-            # The parent is non-dumpable while the child tree runs (Linux), so
-            # the executor cannot reopen the parent's pipe ends via /proc.
-            with _non_dumpable_parent():
-                # Spawn subprocess running the bootstrap script
-                proc = subprocess.Popen(
-                    _bootstrap_command(lease.interpreter)
-                    if lease is not None
-                    else _bootstrap_command(),
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    env=_default_env(),
-                    **_spawn_kwargs(),
-                )
-                pidfd: int | None = None
-                drain: _PipeDrain | None = None
-                result: CodeResult | None = None
-                try:
-                    pidfd = _pin_pidfd(proc.pid)
-                    assert proc.stderr is not None
-                    drain = _PipeDrain(proc.stderr)
-                    drain.start()
-                    result = self._dispatch_loop(
-                        proc,
-                        code,
-                        tool_docs,
-                        namespace or {},
-                        timeout,
-                        max_tool_calls,
-                        tool_timeout,
-                        env=resolved_env,
-                        cwd=child_cwd,
-                        stdin_b64=stdin_b64,
+            lease = None
+            if requirements is not None:
+                assert dependencies is not None
+                with acquire_provisioning():
+                    if workspace is not None:
+                        assert child_cwd is not None
+                        _create_workspace(child_cwd)
+                    lease = lease_dependency_environment(
+                        dependencies,
+                        kind=dependencies_kind,
+                        extra=dependencies_extra,
+                        requirements=requirements,
                     )
-                finally:
-                    # Give the leader a bounded chance to finish its own shutdown
-                    # (atexit handlers), then tear down anything left in the group.
-                    # The nested finally keeps teardown running even when the
-                    # exception that brought us here (e.g. KeyboardInterrupt) is
-                    # still in flight.
+            elif workspace is not None:
+                assert child_cwd is not None
+                _create_workspace(child_cwd)
+
+            try:
+                admission.begin_execution()
+                # The parent is non-dumpable while the child tree runs (Linux), so
+                # the executor cannot reopen the parent's pipe ends via /proc.
+                with _non_dumpable_parent():
+                    # Spawn subprocess running the bootstrap script
+                    proc = subprocess.Popen(
+                        _bootstrap_command(lease.interpreter)
+                        if lease is not None
+                        else _bootstrap_command(),
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        env=_default_env(),
+                        **_spawn_kwargs(),
+                    )
+                    executed = True
+                    pidfd: int | None = None
+                    drain: _PipeDrain | None = None
+                    result: CodeResult | None = None
                     try:
-                        # On cancellation the child is torn down at once; the
-                        # atexit window only helps a child that is finishing.
-                        if result is not None:
-                            with contextlib.suppress(subprocess.TimeoutExpired):
-                                proc.wait(timeout=_ATEXIT_SECONDS)
+                        pidfd = _pin_pidfd(proc.pid)
+                        assert proc.stderr is not None
+                        drain = _PipeDrain(proc.stderr)
+                        drain.start()
+                        result = self._dispatch_loop(
+                            proc,
+                            code,
+                            tool_docs,
+                            namespace or {},
+                            timeout,
+                            max_tool_calls,
+                            tool_timeout,
+                            env=resolved_env,
+                            cwd=child_cwd,
+                            stdin_b64=stdin_b64,
+                        )
                     finally:
+                        # Give the leader a bounded chance to finish its own shutdown
+                        # (atexit handlers), then tear down anything left in the group.
+                        # The nested finally keeps teardown running even when the
+                        # exception that brought us here (e.g. KeyboardInterrupt) is
+                        # still in flight.
                         try:
-                            _terminate_group(proc)
+                            # On cancellation the child is torn down at once; the
+                            # atexit window only helps a child that is finishing.
+                            if result is not None:
+                                with contextlib.suppress(subprocess.TimeoutExpired):
+                                    proc.wait(timeout=_ATEXIT_SECONDS)
                         finally:
                             try:
-                                # Descendants may have inherited stderr; only after
-                                # the group is gone is EOF guaranteed.  An escaped
-                                # descendant can hold the pipe open, so the wait
-                                # is bounded and the drain is stopped afterwards.
-                                try:
-                                    if drain is not None:
-                                        drain.join(_DRAIN_GRACE_SECONDS)
-                                finally:
-                                    if drain is not None:
-                                        drain.stop()
-                                        drain.join(_DRAIN_JOIN_SECONDS)
+                                _terminate_group(proc)
                             finally:
-                                _close_fd(pidfd)
+                                try:
+                                    # Descendants may have inherited stderr; only after
+                                    # the group is gone is EOF guaranteed.  An escaped
+                                    # descendant can hold the pipe open, so the wait
+                                    # is bounded and the drain is stopped afterwards.
+                                    try:
+                                        if drain is not None:
+                                            drain.join(_DRAIN_GRACE_SECONDS)
+                                    finally:
+                                        if drain is not None:
+                                            drain.stop()
+                                            drain.join(_DRAIN_JOIN_SECONDS)
+                                finally:
+                                    _close_fd(pidfd)
 
-                assert result is not None and drain is not None
-                drained, clipped = drain.snapshot()
-                if not drained and not clipped:
-                    return result
-                return CodeResult(
-                    stdout=result.stdout,
-                    stderr=_merge_stderr(drained, clipped, result.stderr),
-                    return_code=result.return_code,
-                    timed_out=result.timed_out,
-                    timeout_tool=result.timeout_tool,
-                )
+                    assert result is not None and drain is not None
+                    drained, clipped = drain.snapshot()
+                    if not drained and not clipped:
+                        return result
+                    return CodeResult(
+                        stdout=result.stdout,
+                        stderr=_merge_stderr(drained, clipped, result.stderr),
+                        return_code=result.return_code,
+                        timed_out=result.timed_out,
+                        timeout_tool=result.timeout_tool,
+                    )
+            finally:
+                if lease is not None:
+                    lease.release()
         finally:
-            if lease is not None:
-                lease.release()
+            admission.release(runtime="ipc", measured=executed)
 
     def _dispatch_loop(
         self,
