@@ -167,7 +167,7 @@ typical Linux host; not measured here, CI-only).
 
 | # | Direction | `type` | Fields | Meaning |
 |---|---|---|---|---|
-| 1 | main → child | `init` | `protocol`: integer; `tools`: object mapping tool name → docstring or `null`; `code`: string | Start one execution. A legacy list of names is also accepted |
+| 1 | main → child | `init` | `protocol`: integer; `tools`: object mapping tool name → docstring or `null`; `code`: string; optional additive fields: `env` (object of string → string), `cwd` (absolute directory string), `stdin` (base64 string of raw input bytes, at most `MAX_INPUT_BYTES`) | Start one execution. A legacy list of names is also accepted |
 | 2 | child → main | `call` | `protocol`: integer; `tool`: string; `args`: array; `kwargs`: object | Execute this tool with these positional and keyword arguments. The child blocks immediately after sending |
 | 3 | main → child | `result` | `protocol`: integer; `value`: any codec value **or** `error`: string; `error_kind`: `"codec"` when the failure is encoding | Exactly one answer per `call`; `value` and `error` are mutually exclusive |
 | 4 | child → main | `done` | `protocol`: integer; `stdout`: string; `stderr`: string; `rc`: integer | The code finished (normally or by raising). Terminal message. A current child sends `stdout: ""` (output travels in `out` frames); a parent still accepts a non-empty `done.stdout` from an older child and appends it |
@@ -276,6 +276,114 @@ one event queue bounded by the overall `timeout` and the in-flight call's own de
   come from the stub (it holds a lock) and fails the execution as a protocol violation.
 - Tool calls are still answered one at a time, in the order received.
 
+### 3.2 Execution context: `env`, `cwd`, `workspace`, `stdin` (#9)
+
+Both runtimes accept four keyword-only execution-context options.
+
+- **`env: Mapping[str, str] | None = None`.** `None` copies only a platform
+  allow-list from the caller's environment at call time: POSIX `PATH`, `HOME`,
+  `LANG`, `LC_ALL`, `LC_CTYPE`, `TMPDIR`, `USER`, `LOGNAME`; Windows
+  (case-insensitive match, caller spelling kept) `Path`, `SYSTEMROOT`, `WINDIR`,
+  `COMSPEC`, `PATHEXT`, `USERPROFILE`, `TEMP`, `TMP`, `SYSTEMDRIVE`. Only keys
+  present are copied, so caller tokens and credentials are not forwarded.
+  An explicit mapping replaces the default entirely (no merge); `{}` gives an
+  empty environment. Callers restore the old inherited environment with
+  `env=dict(os.environ)`. Names must be non-empty strings without `=` or NUL;
+  values must be strings without NUL. A bad mapping raises `TypeError` or
+  `ValueError` before any side effect (no workspace is created, no process
+  starts). Because only allow-listed names are copied, a variable missing from
+  the caller's environment (for example `PATH`) is missing in the child too.
+
+  *Changelog note.* The default environment no longer carries `PYTHONPATH`,
+  `VIRTUAL_ENV`, `LD_LIBRARY_PATH`, `SSL_CERT_FILE`, proxy variables
+  (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, ...), `TZ`, or `TERM`. Pass what the
+  code needs explicitly, for example
+  `env={"PATH": os.environ["PATH"], "HTTPS_PROXY": "http://proxy:3128", "TZ": "UTC"}`,
+  or copy chosen variables with
+  `env={k: v for k, v in os.environ.items() if k in ("PATH", "PYTHONPATH", "VIRTUAL_ENV")}`,
+  or `env=dict(os.environ)` for full inheritance (an explicit mapping replaces
+  the default; it is never merged). The interpreter itself may add variables of its own to the
+  child (for example `LC_CTYPE` under a C locale, `__CF_USER_TEXT_ENCODING` on
+  macOS, `__PYVENV_LAUNCHER__` for a framework virtualenv).
+- **`cwd: str | os.PathLike[str] | None = None`.** `None` inherits the caller's
+  working directory. Relative paths resolve against the caller's directory at
+  call time, with symlinks resolved first (`realpath` semantics, so `link/..`
+  is the parent of the link target, as for the OS `chdir`); a missing or
+  non-directory path raises `ValueError` before any process is spawned. `workspace` and `cwd` are mutually exclusive
+  (`ValueError`).
+- **`workspace: str | os.PathLike[str] | None = None`.** Creates the directory
+  (including parents) if missing and uses it as the child's working directory;
+  its contents persist after `execute()` returns. A path that cannot be
+  created or is not a directory raises `ValueError` before spawning. All
+  options are validated first and the directory is created last, so a call
+  rejected for any other argument leaves no directory behind.
+- **`stdin: str | bytes | None = None`.** Feeds data to the child's standard
+  input and then EOF. `str` is encoded UTF-8; `bytes` pass verbatim
+  (`bytearray` and `memoryview` are copied to `bytes`); `None`
+  points stdin at `os.devnull` so reads return EOF immediately. Payloads are
+  capped at `MAX_INPUT_BYTES` (1 MiB, matching `MAX_TOOL_VALUE_BYTES`); larger
+  input raises `ValueError` before spawning. Write failures and blocked or
+  ignored stdin never raise or hang `execute()`: the writer is bounded by
+  `timeout` and joined/closed before return. `SIGPIPE` is blocked in the writer
+  thread (POSIX), so a host that reset it to `SIG_DFL` is not killed when the
+  child exits before reading; `EPIPE` ends the writer as a normal early exit.
+
+**`SubprocessRuntime`.** `Popen` receives `env`, `cwd`, and
+`stdin=PIPE|DEVNULL` directly. Stdin bytes are written by a `_StdinWriter`
+thread on a duplicated raw descriptor in non-blocking mode, in chunks of at
+most 16 KiB with the stop event checked between chunks, and the descriptor is
+always closed; the thread is stopped and joined after process teardown.
+Limitation: where `os.set_blocking` does not work on pipes (Windows, some
+Python builds) a write can block inside the kernel and the stop event is not
+seen. On Windows, teardown then closes the write end from the stopping thread
+after the join times out; closing the handle from another thread makes the
+pending `WriteFile` fail with an error, which ends the writer. On POSIX nothing
+is closed from another thread (the descriptor number could be reused); the
+blocked write ends with `EPIPE` once the child's group is gone. This is best effort and
+is not exercised by Linux development testing; the writer is a daemon thread
+that holds no other resource, so in the worst case it outlives `execute()`
+until the child's pipe is torn down with the process group or job. The Linux
+`posix_spawn` fast path passes the resolved `env`
+mapping as its environment and uses file actions: `DUP2` of a pipe read end for
+`stdin` bytes (or `os.devnull` for `None`) onto fd 0. It has no directory-change
+action, so a non-`None` `cwd`/`workspace` always makes it return `None` and fall
+back to `Popen`; the fast path stays in use for default calls and for
+`env`/`stdin` without a directory change. Tests that monkeypatch
+`_posix_spawn_session` to force the fallback pass `lambda *args, **kwargs: None`.
+Setup after the spawn (descriptor duplication, drain threads, pidfd pin, waiter,
+stdin writer) runs inside the teardown scope, so a failure there kills the child
+group and closes every descriptor.
+
+**`IpcSubprocessRuntime`.** The caller spawns the supervisor with the
+platform allow-list environment and the caller's cwd; the user-code environment
+and directory apply to the **executor** process. The host `init` frame carries
+`env` (mapping), optional `cwd` (absolute), and optional `stdin` (base64 of the
+encoded bytes). The supervisor validates `env` with the same rules as the
+parent (a malformed `env` fails the init: one `done` frame with `rc` 1 and an
+error naming `env`, never a silent fallback to the allow-list), starts the
+executor with `env=` and `cwd=` (`ValueError` from the spawn is reported like
+`OSError`), and forwards `stdin` in the internal `init` frame. The `init` line
+is read with a bound of base64 of `MAX_INPUT_BYTES` plus 16 MiB of code, tool
+docstring, and environment overhead in the supervisor and the executor; a
+longer line is refused with a `done` (`rc` 1, "init frame exceeds ...") instead
+of being buffered. The
+executor decodes it and points its own fd 0 at a temporary file (closed right
+after `dup2`; no extra inherited handle on any platform) before running user code. This
+gives user stdin a data path separate from both the host protocol channel and
+the executor's relocated internal protocol descriptors, without any extra
+inherited handle on Windows; an empty payload yields EOF and `None` leaves fd 0
+on `os.devnull`. On Windows fd 0 is switched to binary mode so bytes are not
+newline-translated. One launcher (`_launcher_command`) starts both the
+supervisor and the executor. It removes cwd entries from `sys.path`, imports
+everything `main()` needs (`ctypes`, `resource` or `msvcrt`, `codecell._runtime`)
+before any other code runs, and only then calls `main`, so a workspace
+containing a shadowing `codecell`, `ctypes`, or `resource` module cannot break
+or hijack either process. The executor restores the original `sys.path`
+right before it executes user code; nothing is added to it, so the package root
+is importable by user code only if it was on the path to begin with. The
+supervisor runs no user code and keeps the filtered path. Existing protocol-isolation guarantees
+(§3) are unchanged: user stdin is never the protocol channel.
+
 ## 4. Errors on the wire
 
 A `result` with `error` is the only in-band failure channel. The child turns it into
@@ -334,6 +442,7 @@ caller round-trips to the same type.
 | Child exits without `done` (`os._exit(n)`, EOF) | Failure: `return_code = n`, or `1` when `n` is `0`; `stderr` ends with `Child process exited with status <n> without sending a result`. `os._exit(0)` is therefore **no longer** reported as success (this fixes the former `rc=0, stdout=''` ambiguity). `stdout` is what was streamed before the exit; text still in the child's unflushed buffer is lost |
 | Fatal signal | `return_code` is the **negative** signal number (`-15` `SIGTERM`, `-9` `SIGKILL`), not a 0–255 exit status; `stderr` ends with `Child process was killed by signal <n> (<NAME>) without sending a result`; streamed `stdout` is kept. `SIGHUP` yields `-1`, which collides with the timeout sentinel — disambiguate with `timed_out` |
 | Write to the child's stdin fails (`BrokenPipeError`, `OSError`) | Failure `CodeResult` (non-zero `return_code`, message naming the error and the child's exit); `execute()` does not raise and teardown still runs. A genuine `done` already queued from the child wins over the synthetic failure, also when the child ends without EOF being seen |
+| User `stdin` is ignored, blocked, or the child exits early | Never raises or hangs: `CodeResult` comes from the execution/timeout path. The writer is stopped and joined during teardown; in IPC the payload is a bounded temp file on the executor's fd 0, not a stream whose writer could stall |
 | Channel destroyed (the cell closed the executor's relocated output fd, or both relocated fds) | `return_code=1`, executor bootstrap traceback and the supervisor's executor-exit failure line in `stderr`; stdout streamed before the closure is kept. Closing only the relocated input fd is not itself a terminal failure; a pending or later tool call raises in the cell (`return_code=1`) |
 | Protocol mismatch | `return_code=1`; the child's actionable `done.stderr` when `init` is wrong, or `"Protocol mismatch: child sent ..., expected 1"` when a child frame is wrong |
 | Malformed frame, newline-terminated | ignored when it is not a JSON object; a JSON object with a wrong or missing `protocol` fails the call as a protocol mismatch |
@@ -411,6 +520,12 @@ A new backend (`ContainerRuntime`, Wasm, remote sandbox) is contract-compliant w
 | Change | Issue | Effect on this document |
 |---|---|---|
 | Supervisor/executor split | #21 | §3 now names the process boundary: host frames are constructed only by the supervisor; executor user code has no host protocol fd and speaks a data-only internal `kind` protocol; Linux marks supervisor, executor, and the calling parent (for the duration of `execute()`, refcounted and restored) non-dumpable; Windows uses a supervisor-owned `KILL_ON_JOB_CLOSE` Job Object for the executor tree; both supervisor readers bound line length and apply 256-frame backpressure. Attacks from the pre-#21 evidence (frame walking, closure cells, `/proc` fd reopen) reach only the internal channel or fail |
+
+### Implemented on this branch (#9)
+
+| Change | Issue | Effect on this document |
+|---|---|---|
+| Execution context options | #9 | §3.2 and the `init` frame row add `env`, `cwd`, `workspace`, and `stdin`: safe allow-list environment by default, validated directory/workspace resolution before spawn, bounded stdin; `SubprocessRuntime` feeds stdin on a pipe/devnull via `Popen` or `posix_spawn` file actions, and `IpcSubprocessRuntime` carries stdin in the init frame into a temp file on the executor's fd 0 with no protocol-channel overlap |
 
 ### Remaining 0.3.0 work
 
@@ -649,6 +764,207 @@ recording them in the manifest. macOS and Windows behaviour is written but
 `verify-published`. The resolver (#44), sealed config loading and integrity
 verification (#47), and the networked wheel source are wired in their own
 issues.
+
+
+## 11. Dependency environments: configuration and integrity
+
+Status: the configuration and integrity module `codecell._deps_integrity` is
+implemented for epic #43 / #47. **No call site exists yet**: nothing in codecell
+calls these functions today. Wiring them into provisioning (#45) and into the
+interpreter launch path is a later step, and until then none of the guarantees
+below apply to a running cell. Tests are CI-only and were not run locally.
+
+### 11.1 Sealed deployment configuration (`load_config`, `validate_config`)
+
+`load_config(**overrides) -> DepsConfig` builds the deployment configuration
+from explicit keyword arguments and `CODECELL_*` environment variables. The
+environment, including `HOME` (`USERPROFILE` on Windows) used for `~`
+expansion, is copied into one local snapshot at call time; no later
+`os.environ` read happens. Explicit arguments win over the environment key by
+key. The returned `DepsConfig` is a frozen dataclass: there is no setter,
+assigning to a field raises `FrozenInstanceError`, and later environment
+changes are ignored. `object.__setattr__` can still bypass a frozen dataclass
+inside the same process; that is out of reach of this API.
+
+`validate_config(config) -> DepsConfig` checks every field and returns a
+normalised copy; `load_config` always calls it. **Bare `DepsConfig(...)`
+construction is not validated.** Only a config that went through
+`load_config` or `validate_config` carries the guarantees below.
+
+| Setting | Environment variable | Default | Bound |
+|---|---|---|---|
+| `cache_dir` | `CODECELL_CACHE_DIR` | per-OS cache root (`None` here) | absolute or `~` |
+| `offline` | `CODECELL_OFFLINE` | `False` | |
+| `index_url` | `CODECELL_INDEX_URL` | `None` (PyPI) | |
+| `wheelhouse` | `CODECELL_WHEELHOUSE` | `None` | absolute or `~` |
+| `entry_idle_ttl` | `CODECELL_ENTRY_IDLE_TTL` | 24 h | (0, 10 years] |
+| `cache_ttl` | `CODECELL_CACHE_TTL` | 7 days | (0, 10 years] |
+| `cache_max_bytes` | `CODECELL_CACHE_MAX_BYTES` | 2 GiB | [1, 2^50] |
+| `sweep_interval` | `CODECELL_SWEEP_INTERVAL` | 1 h | (0, 10 years] |
+| `budgets.max_packages` | `CODECELL_MAX_PACKAGES` | 64 | [1, 10000] |
+| `budgets.max_download_bytes` | `CODECELL_MAX_DOWNLOAD_BYTES` | 512 MiB | [1, 2^50] |
+| `budgets.max_unpacked_bytes` | `CODECELL_MAX_UNPACKED_BYTES` | 1 GiB | [1, 2^50] |
+| `budgets.install_timeout` | `CODECELL_INSTALL_TIMEOUT` | 300 s | (0, 24 h] |
+
+Rules, uniform for all variables:
+
+- An empty or all-whitespace environment value is treated as unset.
+- An explicit `None` argument means "use the built-in default"; the
+  environment is not consulted for that key.
+- `CODECELL_OFFLINE` accepts `1`/`true`/`yes`/`on` and `0`/`false`/`no`/`off`
+  (case-insensitive); anything else raises `ValueError`.
+- Integers are plain ASCII decimal digits: no sign, no `_`, no whitespace, no
+  non-ASCII digits, at most 20 digits. Floats must be finite and positive;
+  overflow and out-of-bound values raise `ValueError`.
+- `cache_dir` and `wheelhouse` must be absolute or start with `~` / `~/`
+  (expanded from the snapshot). Relative paths and `~user` are rejected.
+- `wheelhouse` must exist and passes the same safety check as the cache root
+  (section 11.2): not a symlink, owned by the current euid, not group- or
+  world-writable on POSIX.
+- `index_url` must be `http`/`https` with a host. `http` is accepted only for
+  `localhost`, `127.0.0.1`, and `::1`. Userinfo, a fragment, whitespace,
+  control characters, backslashes, and non-ASCII characters are rejected. The
+  stored value is rebuilt from the parsed components (lowercase scheme and
+  host).
+- `offline=True` together with `index_url` raises `ValueError`
+  (conflicting settings). Offline mode with neither a cache directory nor a
+  wheelhouse is allowed; a cache miss fails later.
+- Unknown override keys and unknown budget fields raise `ValueError`.
+  Passing both `budgets` and an individual budget field raises `ValueError`.
+  A mapping passed as `budgets` is copied.
+
+### 11.2 Cache directory safety (`check_cache_root`, `secure_mkdir`, `secure_tree_perms`)
+
+Properties checked today on POSIX:
+
+- `check_cache_root(path, *, boundary=None)`: the root must be a real
+  directory (opened with `O_DIRECTORY|O_NOFOLLOW`, so a symlink is refused),
+  owned by the current euid, and not group- or world-writable. Every ancestor
+  **below the boundary** must satisfy the same rules. The boundary defaults to
+  the user's home directory from the account database. The boundary itself and
+  everything above it (`/`, `/home`, `/tmp`) are not checked, so a root outside
+  the home directory has only its own component checked. The ancestor walk is
+  path-based and point-in-time.
+- `secure_mkdir(path, *, boundary=None)`: creates missing directories 0700
+  with `mkdir(dir_fd=...)` below an opened parent and fixes the mode with
+  `fchmod` on an `O_NOFOLLOW` descriptor (no path-based `chmod`). An existing
+  root must pass `check_cache_root` and is set to 0700 through a descriptor.
+  The first pre-existing ancestor is opened following links and is never
+  modified.
+- `secure_tree_perms(path)`: sets directories to 0700 and regular files to
+  0600 through descriptors, skips symlinks without following them, refuses
+  FIFOs, sockets and devices (`special`) and foreign-owned entries (`owner`).
+  Documented exception: a file that already has the owner-exec bit (venv `bin`
+  entries) becomes 0700. It applies only to trees codecell creates.
+
+Windows: only the symlink/junction (reparse point) and directory checks apply
+to the root. ACLs and ownership are not inspected and `secure_tree_perms` is a
+no-op; deployments on Windows must set the ACL themselves. Windows and macOS
+code paths are written carefully but have not been exercised; development
+verification is Linux only.
+
+Failures raise `IntegrityError` with `.reason` one of `missing`, `symlink`,
+`not_directory`, `owner`, `permissions`, `special`, `unreadable`, `bad_path`.
+
+### 11.3 Cache-entry manifest (`write_entry_manifest`, `read_entry_manifest`, `touch_entry_manifest`, `verify_cache_entry`)
+
+The canonical manifest is `MANIFEST_NAME = "manifest.json"` in the cache entry
+directory. It is the single source of truth; the cache owner (#45/#51) calls
+these functions and does not write its own manifest:
+
+```json
+{"format": 1, "created": 1700000000.5, "last_used": 1700000000.5, "key": "<string>",
+ "files": [
+   {"path": "<relative posix path>", "sha256": "<64 lowercase hex>", "size": 123},
+   {"path": "<relative posix path>", "symlink": "<relative target text or 'external'>"}
+ ]}
+```
+
+Extra top-level keys supplied through `extra` are kept. `files` is sorted by
+`path`. Every regular file and every symlink (file or directory) in the entry
+tree is listed, **including `*.pyc` and `__pycache__` contents**; only the
+entry-root `manifest.json` and entry-root `.manifest-*.tmp` leftovers are
+outside the list. Symlinks are recorded, never followed. A symlink record has
+no hash. Its target text is recorded only when the target is relative and
+stays inside the entry (lexical check), otherwise the literal `"external"` is
+recorded, so no absolute path leaks and the manifest is deterministic across
+builds.
+
+- `write_entry_manifest(path, *, key="", extra=None)` removes stale
+  `.manifest-*.tmp` files, hashes the tree, and writes the manifest as a 0600
+  temp file, fsync, `os.replace`. `extra` is validated (string keys, finite
+  JSON values, no reserved keys) and deep-copied. Call it only after
+  provisioning, including a pre-compile, is finished.
+- `read_entry_manifest(path)` is the strict reader: finite numbers only (NaN
+  and Infinity are rejected), duplicate JSON keys, duplicate or unsorted
+  paths, absolute, `..`, `.`, empty-segment, NUL, backslash, drive-letter and
+  any `:`-containing segments are rejected, as is a symlinked or non-regular
+  `manifest.json`.
+- `touch_entry_manifest(path, now)` reads strictly, sets `last_used`, and
+  rewrites atomically. It does not re-hash.
+- `verify_cache_entry(path)` requires **exact set equality**: every file and
+  symlink on disk is listed and every listed record exists with the same kind.
+  Files are re-hashed (and their size compared); symlinks are re-read with
+  `readlink` and compared in the same representation. Symlinks are never
+  followed, FIFOs/sockets/devices are refused without being opened, a
+  symlinked entry root is refused, and every `OSError`/`ValueError` is
+  converted to `IntegrityError`. A listed `external` symlink (for example a
+  venv `bin/python` to the host interpreter) is accepted only when listed; the
+  manifest cannot pin what an external target points to.
+
+Bytecode is hashed and listed like any file, because an unchecked-hash or
+sourceless `.pyc` is an import path. The tree must therefore be stable after
+the manifest is written: provisioning must be followed by a pre-compile, and
+the launcher integration (a later step) will set `PYTHONDONTWRITEBYTECODE=1`
+and `-B` so runs do not add bytecode.
+
+`.reason` is one of `missing`, `mismatch`, `unlisted`, `symlink`, `special`,
+`not_directory`, `bad_manifest`, `bad_path`, `unreadable`. An unlisted symlink
+and any retargeted, replaced or added symlink report `symlink`.
+
+Verification is point-in-time and detection only. A same-uid process can
+rewrite a cache entry between verification and use, or rewrite the manifest
+together with the files.
+
+### 11.4 codecell module integrity (`verify_codecell_files`)
+
+`verify_codecell_files(*, allow_unverified=False, tolerate_bytecode=True)`
+compares the imported `codecell` package with the wheel `RECORD` in
+`codecell-*.dist-info` (rows `path,sha256=<urlsafe-base64>,size`, parsed with
+`csv.reader`). It returns a tri-state: `VERIFIED` or `UNVERIFIABLE`, and raises
+`IntegrityError` on a mismatch.
+
+- `UNVERIFIABLE`: no distribution or no `RECORD`, an editable or source-tree
+  install, a `RECORD` without `codecell/` rows, or a distribution whose
+  `codecell` directory realpath differs from `dirname(codecell.__file__)`
+  (some other copy would be verified). With the default
+  `allow_unverified=False` this raises `IntegrityError(reason="unverifiable")`;
+  with `True` it returns `UNVERIFIABLE`.
+- Every `codecell/` row is checked, whatever its file type. `.pyc` rows
+  without a digest (as pip writes them) are accepted.
+- Files under the package directory that `RECORD` does not list raise
+  `unlisted`; symlinks raise `symlink`. Bytecode under `__pycache__` that
+  `RECORD` does not list is what a running Python writes when
+  `PYTHONDONTWRITEBYTECODE` is unset: it is tolerated by default
+  (`tolerate_bytecode=True`) and refused as `unlisted_bytecode` when set to
+  `False`. A `.pyc` outside `__pycache__` is always `unlisted`.
+
+This is detection, not prevention: an attacker who can rewrite both a module
+and the `RECORD` digest defeats it. OS-enforced read-only installation
+requires #30 and the 0.4 container/namespace backend.
+
+### 11.5 TOCTOU and what is not enforced
+
+`verify_cache_entry` and `verify_codecell_files` are intended to run
+immediately before an interpreter launch; **that wiring is a later step and
+does not exist yet**. Once wired, there is still a time-of-check/time-of-use
+window: a same-uid, non-sandboxed process can rewrite files in the cache or in
+the codecell installation after verification and before use. Preventing that
+needs an OS-enforced read-only view or a separate namespace (#30 and the 0.4
+container/namespace backend). User code and dependency manifests cannot change
+a `load_config` result through this API: it is a frozen object with no setter.
+See `THREAT_MODEL.md` section 12 for the enforced / detected / not-enforced
+table.
 
 ## 12. Dependency environment description (#46)
 
