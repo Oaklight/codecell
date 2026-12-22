@@ -13,16 +13,24 @@ Design
 
       <root>/envs/<key>/venv/          # disposable virtual environment
       <root>/envs/<key>/manifest.json  # created/last_used, key inputs, hashes
+      <root>/envs/<key>/building       # build marker, present until publish
       <root>/locks/<key>.lock          # advisory lock (O_CREAT|O_EXCL file)
-      <root>/tmp/build-*/              # atomic staging area
+      <root>/tmp/build-*/              # temporary wheel download area
       <root>/last_sweep                # throttle timestamp for ``sweep()``
 
   ``<key>`` is the SHA-256 of the JSON-encoded key inputs: implementation,
   Python version, platform tag and ``ResolvedSet.spec_hash()``.
 
-* ``manifest.json`` (``ENTRY_MANIFEST_NAME``) is written last, inside the
-  staging directory, before the directory is moved into ``envs/`` with
-  ``os.replace``.  Its format (version 1) is::
+* ``manifest.json`` (``ENTRY_MANIFEST_NAME``) is written last in the entry
+  directory and then the ``building`` marker is removed atomically (publish).
+  Venvs are not relocatable, so the venv is built directly at its final path
+  ``envs/<key>/venv`` under the per-key lock: entry-point script shebangs and
+  ``activate`` scripts point at the final interpreter path, and wheel-provided
+  scripts work without rewriting.  ``python -m`` is always safe.  Readers and
+  sweep ignore entries containing ``building``; a leftover directory whose
+  marker is older than ``lock_stale_seconds`` is an orphan and is removed.  On
+  any failure (including ``KeyboardInterrupt``) the whole entry directory is
+  removed.  Its format (version 1) is::
 
       {
         "version": 1,
@@ -46,10 +54,10 @@ Design
         ]
       }
 
-  Every file below the entry except ``manifest.json`` itself is listed,
-  sorted by POSIX-style relative path.  A POSIX symlink is listed with the
-  SHA-256 and length of its target text and an extra ``"symlink"`` field.
-  Module #47 verifies this list.
+  Every file below the entry except ``manifest.json`` and the root
+  ``building`` marker is listed, sorted by POSIX-style relative path.  A POSIX
+  symlink is listed with the SHA-256 and length of its target text and an
+  extra ``"symlink"`` field.  Module #47 verifies this list.
 
 * TTL sweep uses two clocks and the intersection rule: an entry survives only
   while ``now - last_used <= entry_idle_ttl`` **and**
@@ -142,6 +150,7 @@ _TMP_DIR = "tmp"
 _LOCKS_DIR = "locks"
 _VENV_DIR = "venv"
 _INUSE_DIR = "inuse"
+_BUILDING_MARKER = "building"
 _LAST_SWEEP_FILE = "last_sweep"
 _LOCK_POLL_SECONDS = 0.05
 _HASH_CHUNK = 65536
@@ -405,7 +414,38 @@ def _cache_key(inputs: Mapping[str, str]) -> str:
     return hashlib.sha256(blob).hexdigest()
 
 
+def _building_marker_path(entry_dir: str) -> str:
+    return os.path.join(entry_dir, _BUILDING_MARKER)
+
+
+def _is_building(entry_dir: str) -> bool:
+    return os.path.lexists(_building_marker_path(entry_dir))
+
+
+def _building_age(entry_dir: str, now: float) -> float | None:
+    path = _building_marker_path(entry_dir)
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return None
+    stamp: float | None = None
+    if stat.S_ISREG(info.st_mode):
+        try:
+            with open(path, encoding="utf-8") as handle:
+                data = json.load(handle)
+            value = data.get("time") if isinstance(data, dict) else None
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                stamp = float(value)
+        except (OSError, ValueError):
+            stamp = None
+    if stamp is None:
+        stamp = info.st_mtime
+    return now - stamp
+
+
 def _read_manifest(entry_dir: str) -> dict[str, Any] | None:
+    if _is_building(entry_dir):
+        return None
     path = os.path.join(entry_dir, ENTRY_MANIFEST_NAME)
     try:
         with open(path, encoding="utf-8") as handle:
@@ -493,7 +533,7 @@ def _hash_tree(root: str) -> list[dict[str, Any]]:
         for name in filenames:
             path = os.path.join(dirpath, name)
             rel = os.path.relpath(path, root).replace(os.sep, "/")
-            if rel == ENTRY_MANIFEST_NAME:
+            if rel in (ENTRY_MANIFEST_NAME, _BUILDING_MARKER):
                 continue
             if os.path.islink(path):
                 files.append(_symlink_record(root, path))
@@ -1291,6 +1331,25 @@ class EnvironmentCache:
                 ) from exc
         _install_console_scripts(venv_dir, site_packages, scripts_dir, interpreter)
 
+    def _write_building_marker(self, entry_dir: str) -> None:
+        path = _building_marker_path(entry_dir)
+        payload = json.dumps(
+            {"pid": os.getpid(), "time": self._time()}, separators=(",", ":")
+        ).encode("utf-8")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if os.name == "posix":
+            flags |= getattr(os, "O_NOFOLLOW", 0)
+        else:
+            flags |= getattr(os, "O_BINARY", 0)
+        fd = os.open(path, flags, 0o600)
+        try:
+            if os.name == "posix":
+                with contextlib.suppress(OSError):
+                    os.fchmod(fd, 0o600)
+            os.write(fd, payload)
+        finally:
+            os.close(fd)
+
     def _build_and_install(
         self,
         key: str,
@@ -1301,13 +1360,14 @@ class EnvironmentCache:
     ) -> None:
         budgets = self._config.budgets
         tmp_root = os.path.join(self._root, _TMP_DIR)
-        staging = tempfile.mkdtemp(prefix="build-", dir=tmp_root)
+        wheels_staging = tempfile.mkdtemp(prefix="build-", dir=tmp_root)
         if os.name == "posix":
             with contextlib.suppress(OSError):
-                os.chmod(staging, 0o700)
-        moved = False
+                os.chmod(wheels_staging, 0o700)
+        entry_started = False
+        published = False
         try:
-            wheels_dir = os.path.join(staging, "wheels")
+            wheels_dir = os.path.join(wheels_staging, "wheels")
             os.makedirs(wheels_dir, mode=0o700, exist_ok=True)
             wheel_paths = self._fetch_wheels(resolved, wheels_dir)
             unpacked = 0
@@ -1319,9 +1379,18 @@ class EnvironmentCache:
                         f"{budgets.max_unpacked_bytes}",
                         reason="unpacked-size",
                     )
-            venv_dir = os.path.join(staging, _VENV_DIR)
+            os.makedirs(self._envs_dir(), mode=0o700, exist_ok=True)
+            if os.path.lexists(entry_dir):
+                _remove_entry(entry_dir)
+            entry_started = True
+            os.makedirs(entry_dir, mode=0o700)
+            if os.name == "posix":
+                with contextlib.suppress(OSError):
+                    os.chmod(entry_dir, 0o700)
+            self._write_building_marker(entry_dir)
+            venv_dir = os.path.join(entry_dir, _VENV_DIR)
             self._create_venv(venv_dir)
-            interpreter = os.path.join(staging, *interp_rel.split("/"))
+            interpreter = os.path.join(entry_dir, *interp_rel.split("/"))
             if self._venv_has_pip(interpreter):
                 self._pip_install(interpreter, wheels_dir, wheel_paths)
             else:
@@ -1344,17 +1413,16 @@ class EnvironmentCache:
                     }
                     for wheel in resolved.wheels
                 ],
-                "files": _hash_tree(staging),
+                "files": _hash_tree(entry_dir),
             }
-            _write_manifest(staging, manifest)
-            os.makedirs(self._envs_dir(), mode=0o700, exist_ok=True)
-            if os.path.lexists(entry_dir):
-                _remove_entry(entry_dir)
-            os.replace(staging, entry_dir)
-            moved = True
+            _write_manifest(entry_dir, manifest)
+            os.unlink(_building_marker_path(entry_dir))
+            published = True
         finally:
-            if not moved and os.path.exists(staging):
-                shutil.rmtree(staging, ignore_errors=True)
+            if not published and entry_started:
+                with contextlib.suppress(OSError):
+                    _remove_entry(entry_dir)
+            shutil.rmtree(wheels_staging, ignore_errors=True)
 
     def _touch(self, entry_dir: str, manifest: Mapping[str, Any]) -> None:
         updated = dict(manifest)
@@ -1369,39 +1437,62 @@ class EnvironmentCache:
         interpreter = os.path.join(entry_dir, *interp_rel.split("/"))
         self.sweep()
         deadline = time.monotonic() + self._lock_wait_timeout()
-        lock = self._new_lock(key)
-        if not lock.acquire(max(0.0, deadline - time.monotonic())):
-            raise DependencyError(
-                f"timed out waiting for cache lock for {key}",
-                reason="cache-lock-timeout",
-            )
-        try:
-            now = self._time()
-            manifest = _read_manifest(entry_dir)
-            leased = self._entry_has_live_lease(entry_dir, now)
-            valid = (
-                manifest is not None and manifest.get("key") == key and os.path.isfile(interpreter)
-            )
-            if valid and (leased or not self._is_expired(manifest, now)):
-                self._touch(entry_dir, manifest)
-                if lease is not None:
-                    lease._attach()
-                return interpreter
-            if leased and os.path.lexists(entry_dir):
+        while True:
+            lock = self._new_lock(key)
+            if not lock.acquire(max(0.0, deadline - time.monotonic())):
                 raise DependencyError(
-                    f"cache entry {key} is leased by an active run and cannot be rebuilt",
-                    reason="entry-leased",
+                    f"timed out waiting for cache lock for {key}",
+                    reason="cache-lock-timeout",
                 )
-            if os.path.lexists(entry_dir):
-                _remove_entry(entry_dir)
-            if self._config.offline:
-                self._require_offline_wheels(resolved)
-            self._build_and_install(key, key_inputs, resolved, entry_dir, interp_rel)
-            if lease is not None:
-                lease._attach()
-            return interpreter
-        finally:
-            lock.release()
+            wait_delay: float | None = None
+            try:
+                now = self._time()
+                building = _is_building(entry_dir)
+                if building:
+                    age = _building_age(entry_dir, now)
+                    if age is not None and age > self._lock_stale_seconds:
+                        # Orphaned build: the lock is free and the marker is
+                        # older than the lock stale threshold.
+                        _remove_entry(entry_dir)
+                        building = False
+                    else:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise DependencyError(
+                                f"timed out waiting for cache entry {key} to finish building",
+                                reason="cache-lock-timeout",
+                            )
+                        wait_delay = min(_LOCK_POLL_SECONDS, remaining)
+                if not building:
+                    manifest = _read_manifest(entry_dir)
+                    leased = self._entry_has_live_lease(entry_dir, now)
+                    valid = (
+                        manifest is not None
+                        and manifest.get("key") == key
+                        and os.path.isfile(interpreter)
+                    )
+                    if valid and (leased or not self._is_expired(manifest, now)):
+                        self._touch(entry_dir, manifest)
+                        if lease is not None:
+                            lease._attach()
+                        return interpreter
+                    if leased and os.path.lexists(entry_dir):
+                        raise DependencyError(
+                            f"cache entry {key} is leased by an active run and cannot be rebuilt",
+                            reason="entry-leased",
+                        )
+                    if os.path.lexists(entry_dir):
+                        _remove_entry(entry_dir)
+                    if self._config.offline:
+                        self._require_offline_wheels(resolved)
+                    self._build_and_install(key, key_inputs, resolved, entry_dir, interp_rel)
+                    if lease is not None:
+                        lease._attach()
+                    return interpreter
+            finally:
+                lock.release()
+            if wait_delay is not None:
+                time.sleep(wait_delay)
 
     def interpreter_for(self, resolved: ResolvedSet) -> str:
         """Return the path of a Python interpreter with *resolved* installed.
@@ -1473,6 +1564,12 @@ class EnvironmentCache:
                 busy_paths.append(entry_dir)
                 continue
             try:
+                if _is_building(entry_dir):
+                    age = _building_age(entry_dir, now)
+                    if age is not None and age > self._lock_stale_seconds:
+                        _remove_entry(entry_dir)
+                        removed += 1
+                    continue
                 manifest = _read_manifest(entry_dir)
                 leased = self._entry_has_live_lease(entry_dir, now)
                 if not leased and (

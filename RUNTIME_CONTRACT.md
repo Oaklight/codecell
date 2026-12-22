@@ -468,15 +468,19 @@ interpreter or its site-packages.
 
 ### Entry manifest
 
-`manifest.json` (`ENTRY_MANIFEST_NAME`) is written in the staging directory
-before the entry is moved into `envs/`. Version 1 fields: `version` (`1`),
-`key`, `key_inputs` (`implementation`, `python`, `platform`, `spec_hash`),
-`created`, `last_used`, `interpreter` (relative path), `wheels` (name, version,
-filename, sha256), and `files`. `files` lists every file below the entry
-except `manifest.json`, sorted by POSIX-style relative path, with `sha256` and
-`size`; a POSIX symlink is recorded with the SHA-256 and length of its target
-text plus a `symlink` field. Module #47 verifies this list for
-`verify_cache_entry`.
+`manifest.json` (`ENTRY_MANIFEST_NAME`) is written in the entry directory and
+then the `building` marker is removed (publish). Venvs are not relocatable, so
+the venv is built directly at its final path `envs/<key>/venv` under the
+per-key lock; entry-point script shebangs and `activate` scripts therefore
+contain the final interpreter path. Wheel-provided scripts work because paths
+are final; `python -m` is always safe. Version 1 fields: `version` (`1`), `key`,
+`key_inputs` (`implementation`, `python`, `platform`, `spec_hash`), `created`,
+`last_used`, `interpreter` (relative path), `wheels` (name, version, filename,
+sha256), and `files`. `files` lists every file below the entry except
+`manifest.json` and the root `building` marker, sorted by POSIX-style relative
+path, with `sha256` and `size`; a POSIX symlink is recorded with the SHA-256 and
+length of its target text plus a `symlink` field. Module #47 verifies this list
+for `verify_cache_entry`.
 
 ### Provisioning (atomic, wheel-only)
 
@@ -496,9 +500,11 @@ text plus a `symlink` field. Module #47 verifies this list for
    keyword, default 20000; `BudgetExceeded`, `reason="member-count"`) and each
    member's compression ratio (`max_compression_ratio`, default 200;
    `DependencyError`, `reason="compression-ratio"`).
-5. The venv is created in `<root>/tmp/build-*/venv` with the stdlib `venv`
-   module (with pip). If `ensurepip` is unavailable (for example Debian
-   system Python), the error names the missing `python3-venv` package.
+5. The venv is created directly at its final path `envs/<key>/venv` under the
+   per-key lock, after writing a `building` marker file in `envs/<key>/`, with
+   the stdlib `venv` module (with pip). If `ensurepip` is unavailable (for
+   example Debian system Python), the error names the missing `python3-venv`
+   package.
 6. Wheels are installed inside the venv with
    `pip --isolated install --no-index --no-deps --only-binary=:all:
    --find-links <staging wheels>` and no cache. If pip is absent, wheels are
@@ -518,8 +524,14 @@ text plus a `symlink` field. Module #47 verifies this list for
    timestamp and token; stale after `lock_stale_seconds`, default 600 s) makes
    provisioning exclusive. Concurrent callers wait for the winner and reuse
    the finished entry. Locks do not use `fcntl`.
-8. On success the staging directory is moved into `envs/` with `os.replace`.
-   On any failure the staging directory is removed; no partial entry is left.
+8. On success the manifest is written in the entry directory and then the
+   `building` marker is removed (publish). Readers and sweep ignore entries
+   that contain a `building` marker; a leftover directory whose marker is
+   older than `lock_stale_seconds` is an orphan and is removed by sweep or the
+   next provisioning run. On any failure after the entry directory is created
+   (including `KeyboardInterrupt`) the whole entry directory is removed; no
+   partial entry is left. Only the temporary wheel download area stays under
+   `<root>/tmp/build-*/` and is always removed in a `finally` block.
 
 ### TTL, size cap and sweep
 
@@ -531,6 +543,9 @@ text plus a `symlink` field. Module #47 verifies this list for
   oldest-first (by `last_used`) until the total size is under
   `cache_max_bytes`.
 - A busy entry (its lock file is held by an active run) is never deleted.
+- Entries containing a `building` marker are ignored by sweep and readers
+  until the marker is older than `lock_stale_seconds`; then they are treated
+  as orphans and removed.
 - `sweep(force=False)` is synchronous and runs at construction and before
   provisioning, throttled by `<root>/last_sweep` to at most once per
   `sweep_interval`; `force=True` bypasses the throttle for tests. There is no

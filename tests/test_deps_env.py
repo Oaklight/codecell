@@ -943,3 +943,121 @@ def test_unzip_compression_ratio_cap(tmp_path: Path) -> None:
         _unzip_wheel(tmp_path, venv, site, scripts, wheel_path, wheelhouse=wheelhouse)
     assert excinfo.value.reason == "compression-ratio"
     assert not (site / "bomb.py").exists()
+
+
+def _entry_point_wheel(wheelhouse: Path) -> tuple[ResolvedWheel, Path]:
+    return _make_raw_wheel(
+        wheelhouse,
+        [
+            ("mymod.py", b"def main():\n    return 0\n", None),
+            (
+                "rawpkg-1.0.0.dist-info/METADATA",
+                b"Metadata-Version: 2.1\nName: rawpkg\nVersion: 1.0.0\n",
+                None,
+            ),
+            (
+                "rawpkg-1.0.0.dist-info/WHEEL",
+                b"Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+                None,
+            ),
+            (
+                "rawpkg-1.0.0.dist-info/entry_points.txt",
+                b"[console_scripts]\nmytool = mymod:main\n",
+                None,
+            ),
+        ],
+    )
+
+
+def test_build_uses_final_path_for_console_script_unzip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(EnvironmentCache, "_venv_has_pip", lambda self, interpreter: False)
+    wheelhouse = tmp_path / "wheels"
+    wheel, _ = _entry_point_wheel(wheelhouse)
+    cache = EnvironmentCache(
+        _config(tmp_path / "cache", wheelhouse=str(wheelhouse)), time_fn=FakeClock()
+    )
+    interpreter = cache.interpreter_for(_resolved(wheel))
+    entry = Path(interpreter).parents[2]
+    assert entry.parent == Path(cache.cache_root) / "envs"
+    assert not (entry / "building").exists()
+    assert list((Path(cache.cache_root) / "tmp").iterdir()) == []
+    script_name = "mytool" if os.name == "posix" else "mytool.py"
+    script = Path(interpreter).parent / script_name
+    content = script.read_text(encoding="utf-8")
+    assert content.splitlines()[0] == f"#!{interpreter}"
+
+
+def test_build_uses_final_path_for_console_script_pip(tmp_path: Path) -> None:
+    wheelhouse = tmp_path / "wheels"
+    wheel = _make_wheel(wheelhouse, name="rawpkg", version="1.0.0")
+    calls: list[list[str]] = []
+
+    def runner(argv: list[str], *, timeout: float = 0.0) -> subprocess.CompletedProcess[str]:
+        calls.append(list(argv))
+        if "pip" in argv and "--version" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout="pip 99.0\n", stderr="")
+        if "pip" in argv and "install" in argv:
+            script = Path(os.path.dirname(argv[0])) / "mytool"
+            script.write_text(f"#!{argv[0]}\nprint('ok')\n", encoding="utf-8")
+            script.chmod(0o755)
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+
+    cache = EnvironmentCache(
+        _config(tmp_path / "cache", wheelhouse=str(wheelhouse)),
+        time_fn=FakeClock(),
+        command_runner=runner,
+    )
+    interpreter = cache.interpreter_for(_resolved(wheel))
+    entry = Path(interpreter).parents[2]
+    assert entry.parent == Path(cache.cache_root) / "envs"
+    assert not (entry / "building").exists()
+    script = Path(interpreter).parent / "mytool"
+    content = script.read_text(encoding="utf-8")
+    assert content.splitlines()[0] == f"#!{interpreter}"
+    pip_calls = [argv for argv in calls if "pip" in argv and "install" in argv]
+    assert len(pip_calls) == 1
+    assert pip_calls[0][0] == interpreter
+    assert list((Path(cache.cache_root) / "tmp").iterdir()) == []
+
+
+def test_building_marker_is_ignored_then_removed_as_orphan(tmp_path: Path) -> None:
+    wheelhouse = tmp_path / "wheels"
+    wheel = _make_wheel(wheelhouse)
+    clock = FakeClock()
+    cache = EnvironmentCache(
+        _config(tmp_path / "cache", wheelhouse=str(wheelhouse)), time_fn=clock
+    )
+    cache.interpreter_for(_resolved(wheel))
+    entry = _only_entry(cache)
+    marker = entry / "building"
+    marker.write_text(json.dumps({"pid": 123, "time": clock.now}), encoding="utf-8")
+    assert cache._read_manifest(str(entry)) is None
+    clock.advance(10)
+    assert cache.sweep(force=True) == 0
+    assert entry.exists()
+    clock.advance(601)
+    assert cache.sweep(force=True) == 1
+    assert not entry.exists()
+
+
+def test_build_cleanup_on_keyboard_interrupt(tmp_path: Path) -> None:
+    wheelhouse = tmp_path / "wheels"
+    wheel = _make_wheel(wheelhouse)
+
+    def runner(argv: list[str], *, timeout: float = 0.0) -> subprocess.CompletedProcess[str]:
+        if "pip" in argv and "install" in argv:
+            raise KeyboardInterrupt
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+
+    cache = EnvironmentCache(
+        _config(tmp_path / "cache", wheelhouse=str(wheelhouse)),
+        time_fn=FakeClock(),
+        command_runner=runner,
+    )
+    with pytest.raises(KeyboardInterrupt):
+        cache.interpreter_for(_resolved(wheel))
+    assert list((Path(cache.cache_root) / "envs").iterdir()) == []
+    assert list((Path(cache.cache_root) / "tmp").iterdir()) == []
