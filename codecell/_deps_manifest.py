@@ -1534,6 +1534,7 @@ class _InterpreterInfo:
     macos_version: tuple[int, int] | None = None
     pypy_abi: str = ""
     free_threaded: bool = False
+    platform_tag: str = ""
 
 
 def _split_major_minor(text: str) -> tuple[int, int] | None:
@@ -1622,6 +1623,7 @@ def _current_interpreter_info() -> _InterpreterInfo:
         macos_version=_detect_macos() if system == "Darwin" else None,
         pypy_abi=_detect_pypy_abi() if sys.implementation.name == "pypy" else "",
         free_threaded=_detect_free_threaded() if sys.implementation.name == "cpython" else False,
+        platform_tag=sysconfig.get_platform().replace("-", "_").lower(),
     )
 
 
@@ -3111,7 +3113,7 @@ class _Resolver:
         return ResolvedSet(
             python=self._info.python_full_version,
             implementation=self._info.implementation,
-            platform=platform_tags[0] if platform_tags else "any",
+            platform=(self._info.platform_tag or (platform_tags[0] if platform_tags else "any")),
             requirements=tuple(requirements),
             wheels=wheels,
         )
