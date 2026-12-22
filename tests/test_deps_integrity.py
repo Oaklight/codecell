@@ -842,6 +842,7 @@ _GOOD = "a" * 64
         "{}",
         _raw_manifest(format=2),
         _raw_manifest(format=True),
+        _raw_manifest(format=1.0),
         _raw_manifest(created="yesterday"),
         _raw_manifest(created=True),
         _raw_manifest(key=5),

@@ -980,7 +980,7 @@ def _validate_manifest(raw: object) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise IntegrityError("manifest must be a JSON object", reason="bad_manifest")
     data = cast("dict[str, Any]", raw)
-    if data.get("format") != MANIFEST_FORMAT or isinstance(data.get("format"), bool):
+    if type(data.get("format")) is not int or data["format"] != MANIFEST_FORMAT:
         raise IntegrityError(f"manifest format must be {MANIFEST_FORMAT}", reason="bad_manifest")
     for field in ("created", "last_used"):
         if not _is_finite_number(data.get(field)):

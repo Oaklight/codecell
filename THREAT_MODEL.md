@@ -338,23 +338,26 @@ while a JSON-able `dict` returns `{'a': 1}`.
 ## 12. Dependency environments: configuration and cache integrity (#47)
 
 Status: implemented in `codecell._deps_integrity` for epic #43; tests are
-CI-only and were not run locally. Provisioning (#45) calls these checks
-immediately before each interpreter launch. This section uses three grades:
+CI-only and were not run locally. **No call site exists yet**: wiring the
+checks into provisioning and the interpreter launch is a later step, so the
+table describes what the functions do when called, not what a running cell
+experiences today. Details are in `RUNTIME_CONTRACT.md` section 11. This
+section uses three grades:
 
-- **ENFORCED** — the API or an OS check refuses the action at check time.
+- **ENFORCED** — the API or an OS check refuses the action when it is called.
 - **DETECTED** — a hash check reports tampering; it does not prevent it.
 - **NOT ENFORCED** — nothing stops the action; it is documented as a residual.
 
 | Surface | Grade | Mechanism and residual |
 |---|---|---|
-| Configuration tampering after startup | ENFORCED (API) | `load_config` returns a frozen `DepsConfig` with no setter; the `CODECELL_*` environment is snapshotted once per call; explicit arguments win over the environment; unknown keys, invalid values, and conflicting budget arguments raise `ValueError`. Residual: a same-uid process can bypass a frozen dataclass with `object.__setattr__`, monkeypatch the module, or change the environment or code before startup; that is out of reach of the API |
-| Cache directory permissions | ENFORCED on POSIX at check time | `check_cache_root` refuses a symlink, a directory owned by another uid, and a group- or world-writable directory; `secure_mkdir` creates `0700` directories. On Windows only the symlink/junction check applies; ACLs and ownership are not checked. Residual: the check is point-in-time, and a same-uid process can change permissions or contents after it |
-| Cache poisoning (entry contents) | DETECTED | `verify_cache_entry` recomputes SHA-256 for every listed file from `manifest.json` and raises `IntegrityError` with reason `missing`, `mismatch`, `unlisted`, `symlink`, or `bad_manifest`; `__pycache__`, `*.pyc`, and `manifest.json` are ignored and symlinks resolving outside the entry are refused. Residual: an attacker with the same uid can rewrite the manifest along with the files, or modify files after verification |
-| codecell module tampering | DETECTED | `verify_codecell_files` compares installed `codecell/*.py` files against the wheel `RECORD` in `codecell-*.dist-info` before provisioning and fails closed on mismatch; it returns `False` (not verified) when no `RECORD` is available (editable install or source tree). Residual: an attacker who rewrites both a module and its `RECORD` defeats the check; same-uid write access to the installation is not blocked without an OS read-only view |
-| TOCTOU between verification and use | NOT ENFORCED | `verify_cache_entry` and `verify_codecell_files` run immediately before each interpreter launch, but a same-uid non-sandboxed process can rewrite cache files or the codecell installation between verification and use. OS-enforced read-only requires #30 and the 0.4 container/namespace backend |
+| Configuration tampering after startup | ENFORCED (API) | `load_config` returns a frozen `DepsConfig` with no setter, after `validate_config`; the `CODECELL_*` environment and `HOME` are snapshotted once per call; explicit arguments win; unknown keys, invalid or out-of-bound values, and conflicting settings (`offline` with `index_url`) raise `ValueError`. Bare `DepsConfig(...)` construction is not validated. Residual: a same-uid process can bypass a frozen dataclass with `object.__setattr__`, monkeypatch the module, or change the environment or code before startup |
+| Cache directory permissions | ENFORCED on POSIX when called | `check_cache_root` checks the root and every ancestor below the user's home directory: real directory (no symlink), owned by the current euid, not group- or world-writable. `secure_mkdir` creates 0700 directories through `O_NOFOLLOW` descriptors; `secure_tree_perms` sets 0700 directories and 0600 files (owner-exec kept for venv `bin` entries) in trees codecell creates. Not checked: the boundary and everything above it, and any entry codecell did not create. On Windows only the symlink/junction check applies; ACLs and ownership are not checked. Residual: point-in-time, and a same-uid process can change permissions or contents afterwards |
+| Cache poisoning (entry contents) | DETECTED | `verify_cache_entry` requires exact set equality with `manifest.json`: every file and symlink listed, bytecode included, no extra and no missing entries; files are re-hashed and symlinks re-read without being followed (a retargeted, added or replaced symlink is refused); FIFOs and devices are refused without being opened. Residual: an attacker with the same uid can rewrite the manifest along with the files, or modify files after verification; an `external` symlink target (venv interpreter) cannot be pinned |
+| codecell module tampering | DETECTED | `verify_codecell_files` compares every `codecell/` file listed in the wheel `RECORD` and refuses unlisted files; it requires the distribution to own the imported package directory. It returns `UNVERIFIABLE` (and raises unless `allow_unverified=True`) for editable installs, missing `RECORD`, or a mismatching location. Unlisted `__pycache__` bytecode is tolerated by default. Residual: an attacker who rewrites both a module and its `RECORD` defeats the check; same-uid write access to the installation is not blocked without an OS read-only view |
+| TOCTOU between verification and use | NOT ENFORCED | Once wired (a later step), `verify_cache_entry` and `verify_codecell_files` are meant to run before an interpreter launch, but a same-uid non-sandboxed process can rewrite cache files or the codecell installation between verification and use. OS-enforced read-only requires #30 and the 0.4 container/namespace backend |
 
 The configuration and integrity checks do not expand codecell's isolation:
-user code still runs with the caller's uid and filesystem authority (§1, §10).
-They add a deployment-time sealed configuration and point-in-time detection of
-cache or package tampering, not a prevention boundary against a same-uid
-attacker.
+user code still runs with the caller's uid and filesystem authority (section 1
+and section 10 here, and `RUNTIME_CONTRACT.md` section 11). They add a
+deployment-time sealed configuration and point-in-time detection of cache or
+package tampering, not a prevention boundary against a same-uid attacker.
