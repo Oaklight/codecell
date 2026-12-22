@@ -180,7 +180,7 @@ def test_popen_fallback_path(monkeypatch):
     """The Popen branch used off Linux still captures output and enforces timeout."""
     import codecell._runtime as runtime_module
 
-    monkeypatch.setattr(runtime_module, "_posix_spawn_session", lambda argv: None)
+    monkeypatch.setattr(runtime_module, "_posix_spawn_session", lambda *args, **kwargs: None)
     runtime = SubprocessRuntime(NullValidator("python"))
     result = runtime.execute(
         "import sys\nsys.stderr.write('err-line\\n')\nprint('ok')", timeout=10

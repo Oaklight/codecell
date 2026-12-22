@@ -9,16 +9,23 @@ host ``done``, ``out``, or ``call`` frame, nor a host ``result``.
 
 On start the data pipes are relocated above fd 256 and fds 0/1 are pointed
 at ``os.devnull``, then the process is marked non-dumpable on Linux before
-any user code runs.  User code still shares this interpreter with the
-executor's data writer, so it can corrupt its own channel (self-DoS) or
-write data frames; the supervisor validates them and builds the host result.
+any user code runs.  If the supervisor's ``init`` frame carries a ``stdin``
+payload (#9), it is decoded and installed as fd 0 through a temporary file
+before user code runs; fd 0 never carries protocol frames.  User code still
+shares this interpreter with the executor's data writer, so it can corrupt
+its own channel (self-DoS) or write data frames; the supervisor validates
+them and builds the host result.
 """
 
 from __future__ import annotations
 
+import base64
+import binascii
 import builtins
 import contextlib
+import os
 import sys
+import tempfile
 import threading
 import traceback
 from collections.abc import Callable
@@ -26,6 +33,7 @@ from typing import Any
 
 from ._errors import ToolError
 from ._ipc_bootstrap import (
+    _MAX_INIT_LINE_CHARS,
     INTERNAL_PROTOCOL_VERSION,
     KIND_CALL,
     KIND_EOF,
@@ -33,6 +41,7 @@ from ._ipc_bootstrap import (
     KIND_INIT,
     KIND_RESULT,
     _exit_code,
+    _read_bounded_line,
     _reserve_protocol_channel,
     _set_non_dumpable,
     _StreamingStdout,
@@ -47,8 +56,48 @@ from ._wire import (
 )
 
 
-def main() -> None:
-    """Executor entry point."""
+def _install_stdin(stdin_b64: str) -> str | None:
+    """Point fd 0 at a temporary file holding the decoded stdin payload.
+
+    Returns an error message when the payload cannot be installed, else
+    ``None``.  The temporary file is closed right after ``dup2``; fd 0
+    keeps the open file description, so user code reads the exact bytes
+    and then EOF.  No protocol descriptor is involved, and the file is
+    bounded by the parent's ``MAX_INPUT_BYTES``.
+    """
+    try:
+        data = base64.b64decode(stdin_b64, validate=True)
+    except (ValueError, binascii.Error) as exc:
+        return f"Invalid stdin payload: {exc}\n"
+    try:
+        with tempfile.TemporaryFile() as tmp:
+            tmp.write(data)
+            tmp.flush()
+            tmp.seek(0)
+            os.dup2(tmp.fileno(), 0)
+    except OSError as exc:
+        return f"Could not install stdin: {type(exc).__name__}: {exc}\n"
+    if os.name == "nt":
+        try:
+            import msvcrt
+
+            binary_flag = getattr(os, "O_BINARY", 0)
+            if binary_flag:
+                msvcrt.setmode(0, binary_flag)
+        except (ImportError, AttributeError, OSError):
+            pass
+    return None
+
+
+def main(restore_path: list[str] | None = None) -> None:
+    """Executor entry point.
+
+    Args:
+        restore_path: The ``sys.path`` the interpreter started with.  The
+            launcher filters cwd entries out of ``sys.path`` while the runtime
+            modules import; the original is put back right before user code
+            runs, so user code sees the normal ``python -c`` path.
+    """
     _set_non_dumpable()
     proto_in, proto_out = _reserve_protocol_channel()
 
@@ -69,7 +118,17 @@ def main() -> None:
             raise EOFError("Main process closed pipe")
         return resp
 
-    init_line = proto_in.readline()
+    init_line = _read_bounded_line(proto_in, _MAX_INIT_LINE_CHARS)
+    if init_line is None:
+        send_to_main(
+            {
+                "kind": KIND_FINAL,
+                "protocol": INTERNAL_PROTOCOL_VERSION,
+                "rc": 1,
+                "stderr": f"init frame exceeds the limit of {_MAX_INIT_LINE_CHARS} characters\n",
+            }
+        )
+        return
     if not init_line:
         sys.exit(1)
     init = loads(init_line)
@@ -98,6 +157,20 @@ def main() -> None:
     else:
         tool_docs = {name: None for name in raw_tools}
     code: str = init["code"]
+
+    raw_stdin = init.get("stdin")
+    if isinstance(raw_stdin, str):
+        stdin_error = _install_stdin(raw_stdin)
+        if stdin_error is not None:
+            send_to_main(
+                {
+                    "kind": KIND_FINAL,
+                    "protocol": INTERNAL_PROTOCOL_VERSION,
+                    "rc": 1,
+                    "stderr": stdin_error,
+                }
+            )
+            return
 
     from ._runtime import MAX_OUTPUT_BYTES
 
@@ -169,6 +242,10 @@ def main() -> None:
     rc = 0
     stderr_text = ""
     try:
+        # Everything main() needs is imported by now; only user code runs
+        # with the interpreter's original path (cwd entries included).
+        if restore_path is not None:
+            sys.path[:] = restore_path
         exec(compile(code, "<code_execution>", "exec"), exec_globals)
     except BaseException as exc:  # noqa: BLE001 - terminal status is mandatory
         rc = _exit_code(exc)

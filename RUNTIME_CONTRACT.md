@@ -167,7 +167,7 @@ typical Linux host; not measured here, CI-only).
 
 | # | Direction | `type` | Fields | Meaning |
 |---|---|---|---|---|
-| 1 | main → child | `init` | `protocol`: integer; `tools`: object mapping tool name → docstring or `null`; `code`: string | Start one execution. A legacy list of names is also accepted |
+| 1 | main → child | `init` | `protocol`: integer; `tools`: object mapping tool name → docstring or `null`; `code`: string; optional additive fields: `env` (object of string → string), `cwd` (absolute directory string), `stdin` (base64 string of raw input bytes, at most `MAX_INPUT_BYTES`) | Start one execution. A legacy list of names is also accepted |
 | 2 | child → main | `call` | `protocol`: integer; `tool`: string; `args`: array; `kwargs`: object | Execute this tool with these positional and keyword arguments. The child blocks immediately after sending |
 | 3 | main → child | `result` | `protocol`: integer; `value`: any codec value **or** `error`: string; `error_kind`: `"codec"` when the failure is encoding | Exactly one answer per `call`; `value` and `error` are mutually exclusive |
 | 4 | child → main | `done` | `protocol`: integer; `stdout`: string; `stderr`: string; `rc`: integer | The code finished (normally or by raising). Terminal message. A current child sends `stdout: ""` (output travels in `out` frames); a parent still accepts a non-empty `done.stdout` from an older child and appends it |
@@ -276,6 +276,114 @@ one event queue bounded by the overall `timeout` and the in-flight call's own de
   come from the stub (it holds a lock) and fails the execution as a protocol violation.
 - Tool calls are still answered one at a time, in the order received.
 
+### 3.2 Execution context: `env`, `cwd`, `workspace`, `stdin` (#9)
+
+Both runtimes accept four keyword-only execution-context options.
+
+- **`env: Mapping[str, str] | None = None`.** `None` copies only a platform
+  allow-list from the caller's environment at call time: POSIX `PATH`, `HOME`,
+  `LANG`, `LC_ALL`, `LC_CTYPE`, `TMPDIR`, `USER`, `LOGNAME`; Windows
+  (case-insensitive match, caller spelling kept) `Path`, `SYSTEMROOT`, `WINDIR`,
+  `COMSPEC`, `PATHEXT`, `USERPROFILE`, `TEMP`, `TMP`, `SYSTEMDRIVE`. Only keys
+  present are copied, so caller tokens and credentials are not forwarded.
+  An explicit mapping replaces the default entirely (no merge); `{}` gives an
+  empty environment. Callers restore the old inherited environment with
+  `env=dict(os.environ)`. Names must be non-empty strings without `=` or NUL;
+  values must be strings without NUL. A bad mapping raises `TypeError` or
+  `ValueError` before any side effect (no workspace is created, no process
+  starts). Because only allow-listed names are copied, a variable missing from
+  the caller's environment (for example `PATH`) is missing in the child too.
+
+  *Changelog note.* The default environment no longer carries `PYTHONPATH`,
+  `VIRTUAL_ENV`, `LD_LIBRARY_PATH`, `SSL_CERT_FILE`, proxy variables
+  (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, ...), `TZ`, or `TERM`. Pass what the
+  code needs explicitly, for example
+  `env={"PATH": os.environ["PATH"], "HTTPS_PROXY": "http://proxy:3128", "TZ": "UTC"}`,
+  or copy chosen variables with
+  `env={k: v for k, v in os.environ.items() if k in ("PATH", "PYTHONPATH", "VIRTUAL_ENV")}`,
+  or `env=dict(os.environ)` for full inheritance (an explicit mapping replaces
+  the default; it is never merged). The interpreter itself may add variables of its own to the
+  child (for example `LC_CTYPE` under a C locale, `__CF_USER_TEXT_ENCODING` on
+  macOS, `__PYVENV_LAUNCHER__` for a framework virtualenv).
+- **`cwd: str | os.PathLike[str] | None = None`.** `None` inherits the caller's
+  working directory. Relative paths resolve against the caller's directory at
+  call time, with symlinks resolved first (`realpath` semantics, so `link/..`
+  is the parent of the link target, as for the OS `chdir`); a missing or
+  non-directory path raises `ValueError` before any process is spawned. `workspace` and `cwd` are mutually exclusive
+  (`ValueError`).
+- **`workspace: str | os.PathLike[str] | None = None`.** Creates the directory
+  (including parents) if missing and uses it as the child's working directory;
+  its contents persist after `execute()` returns. A path that cannot be
+  created or is not a directory raises `ValueError` before spawning. All
+  options are validated first and the directory is created last, so a call
+  rejected for any other argument leaves no directory behind.
+- **`stdin: str | bytes | None = None`.** Feeds data to the child's standard
+  input and then EOF. `str` is encoded UTF-8; `bytes` pass verbatim
+  (`bytearray` and `memoryview` are copied to `bytes`); `None`
+  points stdin at `os.devnull` so reads return EOF immediately. Payloads are
+  capped at `MAX_INPUT_BYTES` (1 MiB, matching `MAX_TOOL_VALUE_BYTES`); larger
+  input raises `ValueError` before spawning. Write failures and blocked or
+  ignored stdin never raise or hang `execute()`: the writer is bounded by
+  `timeout` and joined/closed before return. `SIGPIPE` is blocked in the writer
+  thread (POSIX), so a host that reset it to `SIG_DFL` is not killed when the
+  child exits before reading; `EPIPE` ends the writer as a normal early exit.
+
+**`SubprocessRuntime`.** `Popen` receives `env`, `cwd`, and
+`stdin=PIPE|DEVNULL` directly. Stdin bytes are written by a `_StdinWriter`
+thread on a duplicated raw descriptor in non-blocking mode, in chunks of at
+most 16 KiB with the stop event checked between chunks, and the descriptor is
+always closed; the thread is stopped and joined after process teardown.
+Limitation: where `os.set_blocking` does not work on pipes (Windows, some
+Python builds) a write can block inside the kernel and the stop event is not
+seen. On Windows, teardown then closes the write end from the stopping thread
+after the join times out; closing the handle from another thread makes the
+pending `WriteFile` fail with an error, which ends the writer. On POSIX nothing
+is closed from another thread (the descriptor number could be reused); the
+blocked write ends with `EPIPE` once the child's group is gone. This is best effort and
+is not exercised by Linux development testing; the writer is a daemon thread
+that holds no other resource, so in the worst case it outlives `execute()`
+until the child's pipe is torn down with the process group or job. The Linux
+`posix_spawn` fast path passes the resolved `env`
+mapping as its environment and uses file actions: `DUP2` of a pipe read end for
+`stdin` bytes (or `os.devnull` for `None`) onto fd 0. It has no directory-change
+action, so a non-`None` `cwd`/`workspace` always makes it return `None` and fall
+back to `Popen`; the fast path stays in use for default calls and for
+`env`/`stdin` without a directory change. Tests that monkeypatch
+`_posix_spawn_session` to force the fallback pass `lambda *args, **kwargs: None`.
+Setup after the spawn (descriptor duplication, drain threads, pidfd pin, waiter,
+stdin writer) runs inside the teardown scope, so a failure there kills the child
+group and closes every descriptor.
+
+**`IpcSubprocessRuntime`.** The caller spawns the supervisor with the
+platform allow-list environment and the caller's cwd; the user-code environment
+and directory apply to the **executor** process. The host `init` frame carries
+`env` (mapping), optional `cwd` (absolute), and optional `stdin` (base64 of the
+encoded bytes). The supervisor validates `env` with the same rules as the
+parent (a malformed `env` fails the init: one `done` frame with `rc` 1 and an
+error naming `env`, never a silent fallback to the allow-list), starts the
+executor with `env=` and `cwd=` (`ValueError` from the spawn is reported like
+`OSError`), and forwards `stdin` in the internal `init` frame. The `init` line
+is read with a bound of base64 of `MAX_INPUT_BYTES` plus 16 MiB of code, tool
+docstring, and environment overhead in the supervisor and the executor; a
+longer line is refused with a `done` (`rc` 1, "init frame exceeds ...") instead
+of being buffered. The
+executor decodes it and points its own fd 0 at a temporary file (closed right
+after `dup2`; no extra inherited handle on any platform) before running user code. This
+gives user stdin a data path separate from both the host protocol channel and
+the executor's relocated internal protocol descriptors, without any extra
+inherited handle on Windows; an empty payload yields EOF and `None` leaves fd 0
+on `os.devnull`. On Windows fd 0 is switched to binary mode so bytes are not
+newline-translated. One launcher (`_launcher_command`) starts both the
+supervisor and the executor. It removes cwd entries from `sys.path`, imports
+everything `main()` needs (`ctypes`, `resource` or `msvcrt`, `codecell._runtime`)
+before any other code runs, and only then calls `main`, so a workspace
+containing a shadowing `codecell`, `ctypes`, or `resource` module cannot break
+or hijack either process. The executor restores the original `sys.path`
+right before it executes user code; nothing is added to it, so the package root
+is importable by user code only if it was on the path to begin with. The
+supervisor runs no user code and keeps the filtered path. Existing protocol-isolation guarantees
+(§3) are unchanged: user stdin is never the protocol channel.
+
 ## 4. Errors on the wire
 
 A `result` with `error` is the only in-band failure channel. The child turns it into
@@ -334,6 +442,7 @@ caller round-trips to the same type.
 | Child exits without `done` (`os._exit(n)`, EOF) | Failure: `return_code = n`, or `1` when `n` is `0`; `stderr` ends with `Child process exited with status <n> without sending a result`. `os._exit(0)` is therefore **no longer** reported as success (this fixes the former `rc=0, stdout=''` ambiguity). `stdout` is what was streamed before the exit; text still in the child's unflushed buffer is lost |
 | Fatal signal | `return_code` is the **negative** signal number (`-15` `SIGTERM`, `-9` `SIGKILL`), not a 0–255 exit status; `stderr` ends with `Child process was killed by signal <n> (<NAME>) without sending a result`; streamed `stdout` is kept. `SIGHUP` yields `-1`, which collides with the timeout sentinel — disambiguate with `timed_out` |
 | Write to the child's stdin fails (`BrokenPipeError`, `OSError`) | Failure `CodeResult` (non-zero `return_code`, message naming the error and the child's exit); `execute()` does not raise and teardown still runs. A genuine `done` already queued from the child wins over the synthetic failure, also when the child ends without EOF being seen |
+| User `stdin` is ignored, blocked, or the child exits early | Never raises or hangs: `CodeResult` comes from the execution/timeout path. The writer is stopped and joined during teardown; in IPC the payload is a bounded temp file on the executor's fd 0, not a stream whose writer could stall |
 | Channel destroyed (the cell closed the executor's relocated output fd, or both relocated fds) | `return_code=1`, executor bootstrap traceback and the supervisor's executor-exit failure line in `stderr`; stdout streamed before the closure is kept. Closing only the relocated input fd is not itself a terminal failure; a pending or later tool call raises in the cell (`return_code=1`) |
 | Protocol mismatch | `return_code=1`; the child's actionable `done.stderr` when `init` is wrong, or `"Protocol mismatch: child sent ..., expected 1"` when a child frame is wrong |
 | Malformed frame, newline-terminated | ignored when it is not a JSON object; a JSON object with a wrong or missing `protocol` fails the call as a protocol mismatch |
@@ -411,6 +520,12 @@ A new backend (`ContainerRuntime`, Wasm, remote sandbox) is contract-compliant w
 | Change | Issue | Effect on this document |
 |---|---|---|
 | Supervisor/executor split | #21 | §3 now names the process boundary: host frames are constructed only by the supervisor; executor user code has no host protocol fd and speaks a data-only internal `kind` protocol; Linux marks supervisor, executor, and the calling parent (for the duration of `execute()`, refcounted and restored) non-dumpable; Windows uses a supervisor-owned `KILL_ON_JOB_CLOSE` Job Object for the executor tree; both supervisor readers bound line length and apply 256-frame backpressure. Attacks from the pre-#21 evidence (frame walking, closure cells, `/proc` fd reopen) reach only the internal channel or fail |
+
+### Implemented on this branch (#9)
+
+| Change | Issue | Effect on this document |
+|---|---|---|
+| Execution context options | #9 | §3.2 and the `init` frame row add `env`, `cwd`, `workspace`, and `stdin`: safe allow-list environment by default, validated directory/workspace resolution before spawn, bounded stdin; `SubprocessRuntime` feeds stdin on a pipe/devnull via `Popen` or `posix_spawn` file actions, and `IpcSubprocessRuntime` carries stdin in the init frame into a temp file on the executor's fd 0 with no protocol-channel overlap |
 
 ### Remaining 0.3.0 work
 
