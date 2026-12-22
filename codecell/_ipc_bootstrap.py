@@ -15,11 +15,13 @@ When the caller requests dependency environments, the parent starts the
 supervisor with an optional ``--executor <path>`` argument naming the leased
 disposable venv interpreter.  The supervisor keeps running on the parent's
 own interpreter (it imports codecell and owns the host protocol), while the
-executor is started with that interpreter; the launcher still inserts the
-parent's package root at ``sys.path[0]`` so the executor imports codecell's
-runtime modules from the parent tree and third-party dependencies from the
-venv's site-packages.  The interpreter path travels only as the supervisor's
-own command-line argument, never in the executor's environment.
+executor is started with that interpreter.  The launcher loads the parent's
+``codecell`` package through an explicit ``importlib.util.spec_from_file_location``
+package spec instead of inserting the parent's package root at
+``sys.path[0]``: stdlib modules and the venv's site-packages keep their normal
+precedence during bootstrap, while codecell modules still come from the parent
+tree.  The interpreter path travels only as the supervisor's own command-line
+argument, never in the executor's environment.
 
 Internal channel
 ----------------
@@ -625,13 +627,17 @@ def _launcher_command(
     The process may start in a directory that holds modules shadowing the
     standard library or ``codecell`` (a caller workspace).  The launcher
     therefore removes cwd entries (``''``, ``'.'``, the absolute cwd) from
-    ``sys.path``, imports the standard-library modules ``main`` needs
-    (``ctypes``, ``resource``, ``msvcrt``) and the runtime modules from the
-    caller's own package tree, and only then proceeds.  The original path is
-    passed to ``main`` when *forward_path* is set so the executor can restore
-    it right before user code runs; nothing is added to it, so the package
-    root is importable by user code only if it was on the path already.  The
-    supervisor runs no user code and keeps the filtered path.
+    ``sys.path``, preimports the standard-library modules ``main`` needs
+    (``ctypes``, ``resource``, ``msvcrt``, ``importlib.util``), and then loads
+    the ``codecell`` package from the caller's own package tree with an
+    explicit ``spec_from_file_location`` spec.  The package root is never
+    inserted on ``sys.path``, so a host site-packages sibling cannot shadow
+    stdlib or the dependency venv's site-packages during bootstrap.  The
+    original path is passed to ``main`` when *forward_path* is set so the
+    executor can restore it right before user code runs; nothing is added to
+    it, so the package root is importable by user code only if it was on the
+    path already.  The supervisor runs no user code and keeps the filtered
+    path.
 
     *executable* selects the interpreter to run (default: ``sys.executable``);
     dependency environments pass the leased venv interpreter for the
@@ -640,7 +646,7 @@ def _launcher_command(
     """
     package_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     # tokenize/linecache: the executor formats tracebacks after the path is restored.
-    preimports = ["ctypes", "tokenize", "linecache"]
+    preimports = ["ctypes", "importlib.util", "tokenize", "linecache"]
     preimports += ["ctypes.wintypes", "msvcrt"] if os.name == "nt" else ["resource"]
     lines = [
         "import os, sys",
@@ -653,7 +659,17 @@ def _launcher_command(
         "        __import__(_name)",
         "    except Exception:",
         "        pass",
-        f"sys.path.insert(0, {package_root!r})",
+        "import importlib.util",
+        f"_pkg_dir = os.path.join({package_root!r}, 'codecell')",
+        "_spec = importlib.util.spec_from_file_location(",
+        "    'codecell', os.path.join(_pkg_dir, '__init__.py'),",
+        "    submodule_search_locations=[_pkg_dir],",
+        ")",
+        "if _spec is None or _spec.loader is None:",
+        "    raise ImportError('cannot load codecell from ' + _pkg_dir)",
+        "_pkg = importlib.util.module_from_spec(_spec)",
+        "sys.modules['codecell'] = _pkg",
+        "_spec.loader.exec_module(_pkg)",
         f"from codecell.{module} import main",
         "import codecell._runtime",
         "main(_path)" if forward_path else "main()",
@@ -665,8 +681,9 @@ def _executor_command(executable: str | None = None) -> list[str]:
     """Run the executor bootstrap from the supervisor's own package tree.
 
     *executable* overrides the interpreter (used for a leased dependency
-    environment); the launcher still pins the supervisor's package root on
-    ``sys.path``.
+    environment); the launcher still loads codecell from the supervisor's own
+    package tree through the controlled package spec, without putting the
+    package root on ``sys.path``.
     """
     return _launcher_command("_ipc_executor", forward_path=True, executable=executable)
 

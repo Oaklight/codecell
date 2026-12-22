@@ -567,7 +567,11 @@ interpreter or its site-packages.
   not by `EnvironmentCache`. `config.cache_dir` overrides the default root.
 - Default cache root: `$XDG_CACHE_HOME/codecell` or `~/.cache/codecell` on
   Linux (also used for other POSIX systems); `~/Library/Caches/codecell` on
-  macOS; `%LOCALAPPDATA%\codecell\Cache` on Windows.
+  macOS; `%LOCALAPPDATA%\codecell\Cache` on Windows. `load_config` resolves
+  this default once from its environment snapshot and stores the absolute path
+  in the sealed `DepsConfig`; later environment changes cannot move it. A bare
+  `DepsConfig(cache_dir=None)` constructed outside `load_config` still falls
+  back to the default root at `EnvironmentCache` construction only.
 
 ### Cache layout and permissions
 
@@ -576,21 +580,29 @@ interpreter or its site-packages.
   digest. Key inputs have `format_version` (`2`), runtime facts from the
   running interpreter (`implementation`, full `python` version, normalised
   `platform`, `abi` from `SOABI`/cache tag, `libc` from `platform.libc_ver()`,
-  `pip_version`), `ResolvedSet.spec_hash()` and `wheel_digests` (a SHA-256 over
-  the sorted wheel name/version/filename/sha256 lines). `_key_inputs` rejects
-  a resolved set whose implementation, Python major.minor or normalised
-  platform differs from the running interpreter
-  (`DependencyError`, `reason="interpreter-mismatch"`).
+  `free_threaded` for CPython, `pypy_abi` for PyPy, `pip_version`),
+  `ResolvedSet.spec_hash()` and `wheel_digests` (a SHA-256 over the sorted
+  wheel name/version/filename/sha256 lines). `_key_inputs` rejects a resolved
+  set whose implementation, Python major.minor or normalised platform differs
+  from the running interpreter, or whose wheel filenames have no tag supported
+  by the running interpreter (`DependencyError`,
+  `reason="interpreter-mismatch"`).
 - Layout: `<root>/envs/<key>/venv/`, `<root>/envs/<key>/manifest.json`,
   `<root>/envs/<key>/building` (build marker until publish),
   `<root>/envs/<key>/inuse/<pid>-<token>` (transient lease markers),
   `<root>/locks/<key>.lock`, `<root>/tmp/build-<key>-*/` (temporary wheel
-  download area), `<root>/last_sweep`.
-- On POSIX the root must be a real directory (not a symlink), owned by the
-  effective uid, and not group- or world-writable (`st_mode & 0o022 == 0`).
-  New cache directories are created mode `0700`. A root failing these checks
-  is refused with `DependencyError` (`cache-root-owner` /
-  `cache-root-permissions` / `cache-root-invalid`).
+  download area), `<root>/manifests/<key>.json` (cache-side manifest index,
+  §14.2), `<root>/last_sweep`.
+- On POSIX the root, the fixed layout directories (`envs/`, `tmp/`, `locks/`,
+  `manifests/`) and every ancestor below the user's home boundary must be real
+  directories (not symlinks), owned by the effective uid, and not group- or
+  world-writable (`st_mode & 0o022 == 0`). `EnvironmentCache` construction
+  validates existing layout directories before creating anything and creates
+  missing ones `0700` with the shared `check_cache_root`/`secure_mkdir` policy
+  used by manifest-index writes, so a symlinked `manifests/` is refused before
+  provisioning rather than failing after work. Failures surface as
+  `IntegrityError` (a `DependencyError`) with reasons such as `symlink`,
+  `permissions`, `owner`, `not_directory`, or `missing`.
 - A configured `wheelhouse` that exists is refused the same way on POSIX: it
   must not be a symlink or non-directory (`wheelhouse-invalid`), must be owned
   by the effective uid (`wheelhouse-owner`) and must not be group- or
@@ -736,8 +748,10 @@ an entry. Manifest write/replace failures raise `DependencyError`
 - An entry survives only while **both** clocks hold:
   `now - last_used <= entry_idle_ttl` and `now - created <= cache_ttl`.
   Expired entries are removed; then remaining entries are evicted
-  oldest-first (by `last_used`) until the total size (entries, busy entries
-  and `<root>/tmp`) is under `cache_max_bytes`.
+  oldest-first (by `last_used`) until the total size (entries, busy entries,
+  `<root>/tmp`, and `<root>/manifests`) is under `cache_max_bytes`. If
+  manifest-index files alone keep the cache over the cap, the oldest regular
+  `*.json` files in `manifests/` are unlinked after environment eviction.
 - A busy entry (its lock file is held by an active run) is never deleted.
 - Entries containing a `building` marker are ignored by sweep and readers
   until the marker is older than `lock_stale_seconds`; then they are treated
@@ -762,7 +776,9 @@ an entry. Manifest write/replace failures raise `DependencyError`
   starts a daemon heartbeat thread that touches the marker mtime every
   `lease_heartbeat` seconds (constructor keyword, default 30). `__enter__`
   returns the lease; `__exit__` and `release()` (idempotent) stop and join the
-  thread and remove the marker.
+  thread and remove the marker. If attaching fails partway, `_attach` removes
+  the partial marker and empty `inuse/` directory; `lease_for` releases the
+  lease if `_ensure_entry` fails after attaching.
 - A marker is stale when it is older than `lease_stale_seconds` (constructor
   keyword, default 180) and either its recorded pid is dead on the same host
   or it has no verifiable live local pid (no heartbeat). Stale markers are
@@ -815,7 +831,7 @@ construction is not validated.** Only a config that went through
 
 | Setting | Environment variable | Default | Bound |
 |---|---|---|---|
-| `cache_dir` | `CODECELL_CACHE_DIR` | per-OS cache root (`None` here) | absolute or `~` |
+| `cache_dir` | `CODECELL_CACHE_DIR` | per-OS cache root, resolved to an absolute path from the snapshot | absolute or `~` |
 | `offline` | `CODECELL_OFFLINE` | `False` | |
 | `index_url` | `CODECELL_INDEX_URL` | `None` (PyPI) | |
 | `wheelhouse` | `CODECELL_WHEELHOUSE` | `None` | absolute or `~` |
@@ -840,6 +856,13 @@ Rules, uniform for all variables:
   overflow and out-of-bound values raise `ValueError`.
 - `cache_dir` and `wheelhouse` must be absolute or start with `~` / `~/`
   (expanded from the snapshot). Relative paths and `~user` are rejected.
+  When `cache_dir` is not configured (or an explicit `None` is passed), the
+  per-OS default root (`XDG_CACHE_HOME`/`HOME` on POSIX, `LOCALAPPDATA` on
+  Windows, `~/Library/Caches` on macOS) is resolved once from the same
+  environment snapshot and stored as an absolute path in the sealed
+  `DepsConfig`. Later `HOME`/`XDG_CACHE_HOME`/`CODECELL_CACHE_DIR` changes
+  cannot move the cache root used by `EnvironmentCache` or manifest-index
+  helpers.
 - `wheelhouse` must exist and passes the same safety check as the cache root
   (section 11.2): not a symlink, owned by the current euid, not group- or
   world-writable on POSIX.
@@ -887,6 +910,16 @@ verification is Linux only.
 
 Failures raise `IntegrityError` with `.reason` one of `missing`, `symlink`,
 `not_directory`, `owner`, `permissions`, `special`, `unreadable`, `bad_path`.
+
+`EnvironmentCache` validates the cache root and its fixed layout directories
+(`envs/`, `tmp/`, `locks/`, `manifests/`) at construction with the same shared
+`check_cache_root`/`secure_mkdir` policy used by manifest-index writes, and
+creates missing directories `0700`. Existing layout directories are checked
+before anything is created; a symlinked or unsafe `manifests/` is refused at
+construction (no target is followed or written), and on POSIX the same
+ancestor rules below the home boundary apply to the cache root and layout
+directories. This keeps environment provisioning and manifest-index writes on
+one directory safety policy instead of failing only after provisioning.
 
 ### 11.3 Cache-entry manifest (`write_entry_manifest`, `read_entry_manifest`, `touch_entry_manifest`, `verify_cache_entry`)
 
@@ -1168,7 +1201,11 @@ require a Python validator; a validator whose `.lang` is not `"python"` raises
   use `_deps_describe` with interpreter facts alone or with a resolved set.
   They parse and resolve without installing or constructing an
   `EnvironmentCache`; offline they read the manifest index or resolve from a
-  configured wheelhouse, and otherwise raise `OfflineMiss`.
+  configured wheelhouse, and otherwise raise `OfflineMiss`. A wheelhouse
+  resolution failure in offline mode is wrapped as `OfflineMiss` with the
+  `ResolutionError` as its cause; manifest parse refusals still raise
+  `ManifestRejected`. `describe_for_tool_description` validates `max_chars`
+  before any resolution work.
 
 ### 14.2 Provisioning flow and the manifest index
 
@@ -1194,24 +1231,39 @@ index and makes no network call:
    removed. A hit best-effort refreshes `last_used`.
 2. With no index entry, a configured local `config.wheelhouse` is resolved
    with `resolve(..., offline_wheelhouse=config.wheelhouse)`, provisioned only
-   from that wheelhouse, and recorded in the manifest index.
+   from that wheelhouse, and recorded in the manifest index. A
+   `ResolutionError` from this local resolution (for example `no_wheel` or an
+   unusable wheelhouse) is wrapped as `OfflineMiss` with the original error as
+   its cause; `BudgetExceeded` still propagates and invalid manifests remain
+   `ManifestRejected` from the parse step.
 3. Otherwise `OfflineMiss` is raised before any wheel source or network
    operation.
 
 Manifest index layout: `<cache_root>/manifests/<key>.json`, where `<key>` is
 the SHA-256 of a compact JSON object containing the normalised manifest text,
-`kind`, normalised `extra`, and the running interpreter's implementation,
-full Python version, and normalised platform. The file is a JSON object with
-`format: 1`, `version: 1`, `created`, `last_used`, `python`,
+`kind`, normalised `extra`, and the same interpreter facts as the environment
+cache key: implementation, full Python version, normalised platform,
+ABI/SOABI, libc, free-threaded flag, and PyPy ABI. The file is a JSON object
+with `format: 1`, `version: 1`, `created`, `last_used`, `python`,
 `implementation`, `platform`, `requirements`, and `wheels` (`name`, `version`,
 `filename`, `sha256`, `size`, plus `url` for completeness). Writes go through
 an exclusive temporary file in the same directory followed by `os.replace`;
-a failure leaves no temporary file and does not clobber an existing entry.
-Entries follow the same two clocks as cached environments (`entry_idle_ttl`
-and `cache_ttl`). `EnvironmentCache.sweep` cleans expired/malformed manifest
-index entries and stale temporary files, and their bytes count toward
-`cache_max_bytes`; the `manifests/` directory is not treated as an
-environment entry.
+a failure leaves no temporary file and does not clobber an existing entry. A
+valid existing entry for the same key keeps its `created` timestamp when an
+online rewrite refreshes the payload; expired or malformed entries are removed
+first and restart the absolute `cache_ttl` clock. Manifest-index files are
+capped at 4 MiB (`MANIFEST_INDEX_MAX_BYTES`): writes reject larger payloads
+(`manifest-index-too-large`) and reads treat larger files as malformed. JSON
+parsing treats malformed, deeply nested (``RecursionError``), overflowing, or
+out-of-range numbers as malformed; numeric timestamps and wheel sizes must be
+finite and within ±2^53, so raw `OverflowError`/`RecursionError` never escapes
+lookup or sweep. Entries follow the same two clocks as cached environments
+(`entry_idle_ttl` and `cache_ttl`). `EnvironmentCache.sweep` cleans
+expired/malformed/oversized manifest-index entries and stale temporary files;
+their bytes count toward `cache_max_bytes`, and when the cache is still over
+the cap after environment eviction the oldest regular `*.json` files in
+`manifests/` are evicted until it fits; the `manifests/` directory is not
+treated as an environment entry.
 
 ### 14.3 Lease lifetime
 
@@ -1219,17 +1271,26 @@ The lease returned by `lease_for` is held for the entire execution, including
 spawn, dispatch, and teardown. Both runtimes release it in a `finally` block
 so it is released on normal return, validation/runtime exceptions, timeout,
 and cancellation (`KeyboardInterrupt` or task cancellation), and when the
-manifest-index write fails after acquisition. Timeout and cancellation tear
-down the child process group on POSIX as in §3; on Windows the supervisor's
-Job Object handles the executor tree when available. Tests assert that no
-`inuse/` lease marker remains after timeout and after an index-write failure.
+manifest-index write fails after acquisition. `Lease._attach` removes a
+partially created marker and empty `inuse/` directory if writing or starting
+the heartbeat fails, and `lease_for` releases the lease if `_ensure_entry`
+raises after attachment. Timeout and cancellation tear down the child process
+group on POSIX as in §3; on Windows the supervisor's Job Object handles the
+executor tree when available. Tests assert that no `inuse/` lease marker
+remains after timeout, after an index-write failure, after an attach or
+ensure-entry failure, and that the marker is live during an IPC tool callback.
 
 ### 14.4 Executor interpreter and isolation
 
-- `SubprocessRuntime` runs user code as `[lease.interpreter, "-c", code]`
-  instead of the validator's interpreter command. Validation still happens in
-  the host with the supplied validator. `env`, `cwd`, `workspace`, and `stdin`
-  behave as in §3.2.
+- `SubprocessRuntime` runs user code as
+  `[lease.interpreter, *validator_flags, code]`, replacing only the executable
+  element of the validator's interpreter command and preserving any flags
+  before `-c`. The validator command must be shaped `[executable, ..., "-c"]`;
+  another shape raises `ValueError` before provisioning. Validation still
+  happens in the host with the supplied validator. `env`, `cwd`, `workspace`,
+  and `stdin` behave as in §3.2. A manifest that parses to no requirements
+  (whitespace or comments only, or all entries removed by markers) is treated
+  as no dependencies and uses the host interpreter without provisioning.
 - `IpcSubprocessRuntime` runs the supervisor on the parent's own interpreter
   (it imports codecell and owns the host protocol channel). Only the executor
   process is started with the leased interpreter. The parent passes the path
@@ -1237,13 +1298,21 @@ Job Object handles the executor tree when available. Tests assert that no
   to the bootstrap launcher; the supervisor passes it to
   `_executor_command(executable)` -> `_launcher_command(..., executable=...)`.
   The interpreter path is not placed in the executor's environment. The
-  launcher still inserts the parent's package root at `sys.path[0]`, so the
-  executor imports codecell runtime modules from the parent tree while
-  third-party dependencies come from the venv's site-packages. The supervisor
-  body still relays only data frames and validates the internal protocol;
+  launcher loads the parent's `codecell` package with an explicit
+  `importlib.util.spec_from_file_location` package spec instead of inserting
+  the parent's package root at `sys.path[0]`: the filtered original `sys.path`
+  (stdlib and, for the executor, the venv's site-packages) keeps its normal
+  precedence during bootstrap, so a host site-packages sibling cannot shadow
+  stdlib or venv modules while codecell imports, and the package root is never
+  added (user code sees the original path restored right before execution).
+  The supervisor body still relays only data frames and validates the internal
+  protocol;
   `env` (allow-list default unless overridden), `cwd`, `workspace`, and
   `stdin` apply to the executor as in §3.2, and tool calls still run in the
-  main process.
+  main process. For both runtimes the Python validator's interpreter command
+  must be shaped `[executable, ..., "-c"]`; unsupported shapes raise
+  `ValueError` before provisioning (the IPC executor does not consume the
+  validator's flags because its user-code process is the bootstrap launcher).
 
 ### 14.5 Integrity checks
 
@@ -1253,19 +1322,24 @@ Before dependency provisioning, the runtime calls
 unreadable file) propagates and fails closed before any cache construction
 or provisioning. When the result is `UNVERIFIABLE` (editable or source
 install, missing `RECORD`, or a distribution that does not own the imported
-package), the runtime emits a `RuntimeWarning` and continues so development
-and source checkouts still work. The check runs on each dependency execution
-and is detection, not prevention: a same-uid process can still rewrite both
-a cache entry or a module and its `RECORD`; OS-enforced read-only isolation
-belongs to the 0.4 container/namespace backend.
+package), the runtime emits one `RuntimeWarning` per process (attributed to
+the caller at `stacklevel=3`) and continues so development and source
+checkouts still work. The check itself still runs on each dependency
+execution and is detection, not prevention: a same-uid process can still
+rewrite both a cache entry or a module and its `RECORD`; OS-enforced read-only
+isolation belongs to the 0.4 container/namespace backend.
 
 ### 14.6 Honest limits
 
 - Dependency environments are not a sandbox. User code still runs with the
   caller's uid, filesystem, and network unless the caller applies OS controls;
   the disposable venv only isolates Python packages.
-- `NetworkWheelSource` reuses the resolver's URL policy and requires a
-  declared SHA-256, but the index response itself is trusted as resolver input;
+- `NetworkWheelSource` reuses the resolver's URL policy, requires a declared
+  SHA-256, and maps transport failures including `http.client.HTTPException`
+  (`IncompleteRead`, `BadStatusLine`) to `DependencyError(reason=
+  "wheel-fetch-failed")`; `HttpIndex` maps the same exceptions to
+  `ResolutionError(reason="index_error")`. The index response itself is
+  trusted as resolver input;
   mirror compromise and same-uid cache tampering remain detectable (via
   manifest hashes) rather than preventable.
 - The manifest index is a cache of resolved metadata, not a security boundary;

@@ -2024,7 +2024,7 @@ def _parse_simple_json(
     _check_deadline(deadline, package=package)
     try:
         data = json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, OverflowError) as exc:
         raise ResolutionError(
             f"malformed index JSON for {package}",
             package=package,
@@ -2264,7 +2264,7 @@ class HttpIndex:
             TimeoutError,
             OSError,
             ValueError,
-            http.client.InvalidURL,
+            http.client.HTTPException,
         ) as exc:
             if _deadline_passed(deadline):
                 deadline_exceeded_on_error = True

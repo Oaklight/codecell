@@ -136,13 +136,13 @@ result = runtime.execute(
 )
 ```
 
-- `dependencies` 默认是 `requirements.txt` 文本；传入 `dependencies_kind="pyproject"` 时按 `pyproject.toml` 解析（读取 `[project].dependencies` 以及由 `dependencies_extra` 指定的一个可选依赖组）。`None` 或 `""` 保持原有的宿主解释器路径。目前只支持 Python 校验器，其他语言会抛出 `NotImplementedError`。被拒绝的清单会抛出 `ManifestRejected`。
-- 部署期配置通过 `configure_dependencies(**overrides)` 设置，它封装 `load_config()` 并在进程剩余生命周期内固定配置。第二次调用会抛出 `ConfigurationSealedError`（同时是 `DependencyError` 和 `RuntimeError`）。如果从未调用，第一次使用依赖时会在不传覆盖参数的情况下调用一次 `load_config()`。`get_dependency_config()` 返回已固定的 `DepsConfig`；之后再修改环境变量不会生效。
+- `dependencies` 默认是 `requirements.txt` 文本；传入 `dependencies_kind="pyproject"` 时按 `pyproject.toml` 解析（读取 `[project].dependencies` 以及由 `dependencies_extra` 指定的一个可选依赖组）。`None`、`""` 或解析后没有任何依赖（只有空白或注释）的清单保持原有的宿主解释器路径。目前只支持 Python 校验器，其他语言会抛出 `NotImplementedError`。Python 校验器的解释器命令必须以 `-c` 结尾（例如 `[python, "-c"]`）；标志位会保留，只会把可执行文件元素替换为租到的解释器。被拒绝的清单会抛出 `ManifestRejected`。
+- 部署期配置通过 `configure_dependencies(**overrides)` 设置，它封装 `load_config()` 并在进程剩余生命周期内固定配置。第二次调用会抛出 `ConfigurationSealedError`（同时是 `DependencyError` 和 `RuntimeError`）。如果从未调用，第一次使用依赖时会在不传覆盖参数的情况下调用一次 `load_config()`。`get_dependency_config()` 返回已固定的 `DepsConfig`；之后再修改环境变量不会生效。未配置缓存目录时，会从同一配置快照一次性解析各平台的默认根目录，并以绝对路径固定在配置中。
 - `CODECELL_CACHE_DIR`、`CODECELL_OFFLINE`、`CODECELL_INDEX_URL`、`CODECELL_WHEELHOUSE`、`CODECELL_ENTRY_IDLE_TTL`、`CODECELL_CACHE_TTL`、`CODECELL_CACHE_MAX_BYTES`、`CODECELL_SWEEP_INTERVAL`、`CODECELL_MAX_PACKAGES`、`CODECELL_MAX_DOWNLOAD_BYTES`、`CODECELL_MAX_UNPACKED_BYTES`、`CODECELL_INSTALL_TIMEOUT` 只在配置时读取一次。显式参数优先于环境变量。
-- 在线解析使用唯一配置的 HTTPS 索引（默认 PyPI），下载 wheel 时校验 SHA-256，并在 `<cache_root>/manifests/` 下以规范化的清单、kind、extra 和解释器信息为键，原子地写入缓存侧清单索引。`offline=True` 时不会发起任何网络请求：只能使用已缓存环境（通过该清单索引找到）和配置的本地 `wheelhouse`，未命中会抛出 `OfflineMiss`。
-- 已准备环境的租约在整个执行期间保持，并在所有退出路径上释放，包括超时、取消和异常。`SubprocessRuntime` 使用 `[lease.interpreter, "-c", code]` 运行代码。`IpcSubprocessRuntime` 让 supervisor 继续运行在宿主解释器上（它持有协议通道），只让 executor 使用租到的解释器启动；解释器路径只作为 supervisor 的命令行参数传递，绝不写入用户可见的环境变量。`env`、`cwd`、`workspace`、`stdin` 仍然作用于运行用户代码的进程。
-- 在准备环境之前，codecell 会根据已安装 wheel 的 `RECORD` 校验自身包文件（`verify_codecell_files(allow_unverified=True)`）。校验不一致会直接失败；可编辑安装或源码安装无法校验时会发出 `RuntimeWarning` 并继续。
-- 只描述不安装：`describe_environment(dependencies=None, *, kind="requirements", extra=None)` 返回解释器信息；提供清单时还会返回解析出的 wheel 集合（紧凑版本是 `describe_for_tool_description`）。离线描述读取清单索引或从已配置的 wheelhouse 解析，绝不会创建环境。
+- 在线解析使用唯一配置的 HTTPS 索引（默认 PyPI），下载 wheel 时校验 SHA-256，并在 `<cache_root>/manifests/` 下以规范化的清单、kind、extra 和解释器信息（implementation、Python 版本、平台、ABI/SOABI、libc、free-threaded 标志和 PyPy ABI）为键，原子地写入缓存侧清单索引。索引文件上限为 4 MiB；重写有效条目时保留原来的 `created`；并会计入总缓存上限并在超出时按最旧优先淘汰。`offline=True` 时不会发起任何网络请求：只能使用已缓存环境（通过该清单索引找到）和配置的本地 `wheelhouse`，未命中或 wheelhouse 解析失败会抛出 `OfflineMiss`（原始 `ResolutionError` 作为 cause）。
+- 已准备环境的租约在整个执行期间保持，并在所有退出路径上释放，包括超时、取消和异常。`SubprocessRuntime` 使用 `[lease.interpreter, *validator_flags, code]` 运行代码，只替换校验器的可执行文件并保留 `-c` 之前的标志位。`IpcSubprocessRuntime` 让 supervisor 继续运行在宿主解释器上（它持有协议通道），只让 executor 使用租到的解释器启动；解释器路径只作为 supervisor 的命令行参数传递，绝不写入用户可见的环境变量。`env`、`cwd`、`workspace`、`stdin` 仍然作用于运行用户代码的进程。
+- 在准备环境之前，codecell 会根据已安装 wheel 的 `RECORD` 校验自身包文件（`verify_codecell_files(allow_unverified=True)`）。校验不一致会直接失败；可编辑安装或源码安装无法校验时每个进程发出一次 `RuntimeWarning` 并继续。
+- 只描述不安装：`describe_environment(dependencies=None, *, kind="requirements", extra=None)` 返回解释器信息；提供清单时还会返回解析出的 wheel 集合（紧凑版本是 `describe_for_tool_description`）。离线描述读取清单索引或从已配置的 wheelhouse 解析，绝不会创建环境。`describe_for_tool_description` 会在任何解析工作之前校验 `max_chars`。
 
 ## API
 

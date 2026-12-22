@@ -867,6 +867,32 @@ class NullValidator(Validator):
         pass
 
 
+def _validate_dependency_validator(validator: Validator) -> None:
+    """Require a Python validator command shaped like ``[executable, ..., "-c"]``.
+
+    Dependency environments replace only the executable element with the
+    leased venv interpreter, preserving any interpreter flags before ``-c``.
+    Other shapes are refused with ``ValueError`` before any provisioning.
+    """
+    command = validator.interpreter
+    if (
+        not isinstance(command, (list, tuple))
+        or len(command) < 2
+        or any(not isinstance(part, str) or not part for part in command)
+        or command[-1] != "-c"
+    ):
+        raise ValueError(
+            "dependency environments require a Python validator interpreter command "
+            f"ending in '-c' (for example [python, '-c']), got {command!r}"
+        )
+
+
+def _dependency_interpreter_argv(validator: Validator, executable: str, code: str) -> list[str]:
+    """Build ``[executable, *validator_flags, code]`` preserving validator flags."""
+    _validate_dependency_validator(validator)
+    return [executable, *validator.interpreter[1:], code]
+
+
 class BaseRuntime(ABC):
     """Abstract base for code execution runtimes.
 
@@ -1006,12 +1032,16 @@ class SubprocessRuntime(BaseRuntime):
             stdin: Data fed to stdin before EOF (``str`` as UTF-8, ``bytes``
                 verbatim); ``None`` gives immediate EOF.  Capped at
                 :data:`MAX_INPUT_BYTES`.
-            dependencies: Optional dependency manifest text.  ``None`` or
-                ``""`` keeps the host interpreter.  Otherwise the manifest
-                is parsed before spawning, resolved and provisioned into a
-                leased disposable venv, and the code runs with
-                ``[lease.interpreter, "-c", code]``; the host validator
-                still validates the code.  Requires a Python validator.
+            dependencies: Optional dependency manifest text.  ``None``,
+                ``""``, or a manifest that parses to no requirements (only
+                whitespace/comments) keeps the host interpreter.  Otherwise
+                the manifest is parsed before spawning, resolved and
+                provisioned into a leased disposable venv, and the code runs
+                as ``[lease.interpreter, *validator_flags, code]``, replacing
+                only the validator interpreter executable while preserving
+                flags.  The host validator still validates the code and its
+                interpreter command must be ``[executable, ..., "-c"]``.
+                Requires a Python validator.
             dependencies_kind: ``"requirements"`` (default) or
                 ``"pyproject"``.
             dependencies_extra: Optional pyproject extras group name.
@@ -1051,6 +1081,10 @@ class SubprocessRuntime(BaseRuntime):
             requirements = parse_dependency_manifest(
                 dependencies, kind=dependencies_kind, extra=dependencies_extra
             )
+            if not requirements:
+                requirements = None
+        if requirements is not None:
+            _validate_dependency_validator(self._validator)
 
         resolved_env, child_cwd, stdin_bytes = _prepare_context(env, cwd, workspace, stdin)
 
@@ -1066,7 +1100,7 @@ class SubprocessRuntime(BaseRuntime):
 
         try:
             argv = (
-                [lease.interpreter, "-c", code]
+                _dependency_interpreter_argv(self._validator, lease.interpreter, code)
                 if lease is not None
                 else [*self._validator.interpreter, code]
             )
@@ -1522,17 +1556,20 @@ class IpcSubprocessRuntime(BaseRuntime):
                 UTF-8, ``bytes`` verbatim); ``None`` gives immediate EOF.
                 Delivered on a separate path from the tool-call protocol and
                 capped at :data:`MAX_INPUT_BYTES`.
-            dependencies: Optional dependency manifest text.  ``None`` or
-                ``""`` keeps the host interpreter.  Otherwise the manifest
-                is parsed before spawning, resolved and provisioned into a
-                leased disposable venv, and the user-code executor process
-                starts with ``lease.interpreter`` while the supervisor stays
-                on the parent's interpreter (it owns the host protocol).
-                The launcher inserts the parent's package root on
-                ``sys.path`` so codecell imports from there and third-party
-                packages come from the venv; ``env`` still applies to the
-                executor and never carries the interpreter path.  Requires a
-                Python validator.
+            dependencies: Optional dependency manifest text.  ``None``,
+                ``""``, or a manifest that parses to no requirements (only
+                whitespace/comments) keeps the host interpreter.  Otherwise
+                the manifest is parsed before spawning, resolved and
+                provisioned into a leased disposable venv, and the user-code
+                executor process starts with ``lease.interpreter`` while the
+                supervisor stays on the parent's interpreter (it owns the host
+                protocol).  The Python validator's interpreter command must
+                be shaped ``[executable, ..., "-c"]``.
+                The launcher loads the parent's ``codecell`` package through a
+                controlled file-location spec so stdlib and venv site-packages
+                stay ahead of host packages during bootstrap; ``env`` still
+                applies to the executor and never carries the interpreter
+                path.  Requires a Python validator.
             dependencies_kind: ``"requirements"`` (default) or
                 ``"pyproject"``.
             dependencies_extra: Optional pyproject extras group name.
@@ -1582,6 +1619,10 @@ class IpcSubprocessRuntime(BaseRuntime):
             requirements = parse_dependency_manifest(
                 dependencies, kind=dependencies_kind, extra=dependencies_extra
             )
+            if not requirements:
+                requirements = None
+        if requirements is not None:
+            _validate_dependency_validator(self._validator)
 
         resolved_env, child_cwd, stdin_bytes = _prepare_context(env, cwd, workspace, stdin)
         stdin_b64 = (

@@ -392,6 +392,15 @@ def _fit(head: list[str], requested: list[str], transitive: list[str], max_chars
     return _truncate_head(head, max_chars)
 
 
+def _validate_max_chars(max_chars: object) -> int:
+    """Validate ``max_chars`` and return it; raise ``ValueError`` otherwise."""
+    if isinstance(max_chars, bool) or not isinstance(max_chars, int):
+        raise ValueError(f"max_chars must be an int, got {type(max_chars).__name__}")
+    if max_chars < _MIN_MAX_CHARS:
+        raise ValueError(f"max_chars must be at least {_MIN_MAX_CHARS}, got {max_chars}")
+    return max_chars
+
+
 def describe_for_tool_description(
     resolved: ResolvedSet | None = None, *, max_chars: int = 1200
 ) -> str:
@@ -418,10 +427,7 @@ def describe_for_tool_description(
         ValueError: When ``max_chars`` is not an ``int``, is a ``bool``, or is
             smaller than 64.
     """
-    if isinstance(max_chars, bool) or not isinstance(max_chars, int):
-        raise ValueError(f"max_chars must be an int, got {type(max_chars).__name__}")
-    if max_chars < _MIN_MAX_CHARS:
-        raise ValueError(f"max_chars must be at least {_MIN_MAX_CHARS}, got {max_chars}")
+    max_chars = _validate_max_chars(max_chars)
     head = _head_sentences(_interpreter_info(), resolved)
     if resolved is None:
         text = " ".join(head)

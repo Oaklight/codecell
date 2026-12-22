@@ -21,14 +21,18 @@ Manifest index
 For each caller manifest the cache keeps
 ``<cache_root>/manifests/<key>.json`` where ``<key>`` is the SHA-256 of the
 normalised manifest text, kind, extra, and the running interpreter's
-implementation, version, and platform.  The file records the serialized
+implementation, version, platform, ABI/SOABI, libc, free-threaded flag, and
+PyPy ABI facts.  The file records the serialized
 :class:`~codecell._deps_types.ResolvedSet` plus ``created`` and ``last_used``
 timestamps and obeys the same idle and absolute TTLs as cached environments
 (``entry_idle_ttl`` / ``cache_ttl``).  Online resolution writes it atomically
-after a lease is obtained; offline lookups read it, ignore and remove expired
-or malformed entries, and lease the cached environment without any network
-attempt.  A configured local wheelhouse is used as the offline fallback when
-the index has no entry.
+after a lease is obtained, preserving the existing ``created`` timestamp when
+a valid entry for the same key is rewritten; offline lookups read it, ignore
+and remove expired, oversized, deeply nested, or malformed entries, and lease
+the cached environment without any network attempt.  A configured local
+wheelhouse is used as the offline fallback when the index has no entry; a
+wheelhouse resolution failure raises :class:`~codecell._deps_types.OfflineMiss`
+with the resolution error as its cause.
 """
 
 from __future__ import annotations
@@ -36,12 +40,8 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
-import math
 import os
-import platform
 import stat
-import sys
-import sysconfig
 import tempfile
 import threading
 import time
@@ -52,6 +52,9 @@ from . import _deps_env as _deps_env_module
 from . import _deps_integrity as _deps_integrity_module
 from . import _deps_manifest as _deps_manifest_module
 from ._deps_describe import (
+    _validate_max_chars,
+)
+from ._deps_describe import (
     describe_environment as _describe_environment,
 )
 from ._deps_describe import (
@@ -59,8 +62,12 @@ from ._deps_describe import (
 )
 from ._deps_env import EnvironmentCache, Lease, default_cache_root
 from ._deps_integrity import (
+    MANIFEST_INDEX_MAX_BYTES,
+    MAX_SAFE_JSON_INT,
     UNVERIFIABLE,
+    finite_json_number,
     load_config,
+    read_regular_json_file,
     secure_mkdir,
     verify_codecell_files,
 )
@@ -70,6 +77,7 @@ from ._deps_types import (
     DepsConfig,
     OfflineMiss,
     Requirement,
+    ResolutionError,
     ResolvedSet,
     ResolvedWheel,
 )
@@ -85,7 +93,8 @@ __all__ = [
 _MANIFEST_INDEX_FORMAT = 1
 _MANIFEST_INDEX_DIR = "manifests"
 _MANIFEST_INDEX_PREFIX = ".manifest-"
-_MAX_INDEX_BYTES = 4 * 1024 * 1024
+_MAX_INDEX_BYTES = MANIFEST_INDEX_MAX_BYTES
+_MAX_SAFE_INDEX_INT = MAX_SAFE_JSON_INT
 
 _IMPORTED_ENVIRONMENT_CACHE = EnvironmentCache
 _IMPORTED_LOAD_CONFIG = load_config
@@ -93,7 +102,9 @@ _IMPORTED_VERIFY_CODECELL_FILES = verify_codecell_files
 _IMPORTED_RESOLVE = resolve
 
 _CONFIG_LOCK = threading.Lock()
+_WARN_LOCK = threading.Lock()
 _CONFIG: DepsConfig | None = None
+_UNVERIFIABLE_WARNED = False
 
 
 class ConfigurationSealedError(DependencyError, RuntimeError):
@@ -167,10 +178,12 @@ def get_dependency_config() -> DepsConfig:
 
 
 def _reset_for_tests() -> None:
-    """Clear the sealed configuration (tests only)."""
-    global _CONFIG
+    """Clear the sealed configuration and warn-once state (tests only)."""
+    global _CONFIG, _UNVERIFIABLE_WARNED
     with _CONFIG_LOCK:
         _CONFIG = None
+    with _WARN_LOCK:
+        _UNVERIFIABLE_WARNED = False
 
 
 def _has_dependencies(dependencies: object) -> bool:
@@ -207,15 +220,25 @@ def _normalised_extra(extra: str | None) -> str:
 
 
 def _manifest_index_identity(text: str, kind: str, extra: str | None) -> dict[str, object]:
-    return {
+    runtime = _deps_env_module._runtime_key_inputs()
+    identity: dict[str, object] = {
         "format": _MANIFEST_INDEX_FORMAT,
         "manifest": _normalised_manifest_text(text),
         "kind": kind,
         "extra": _normalised_extra(extra),
-        "python": platform.python_version(),
-        "implementation": sys.implementation.name.lower(),
-        "platform": sysconfig.get_platform().replace("-", "_").lower(),
     }
+    defaults: dict[str, object] = {"free_threaded": False}
+    for field in (
+        "python",
+        "implementation",
+        "platform",
+        "abi",
+        "libc",
+        "free_threaded",
+        "pypy_abi",
+    ):
+        identity[field] = runtime.get(field, defaults.get(field, ""))
+    return identity
 
 
 def _manifest_index_path(config: DepsConfig, text: str, kind: str, extra: str | None) -> str:
@@ -228,11 +251,7 @@ def _manifest_index_path(config: DepsConfig, text: str, kind: str, extra: str | 
 
 
 def _is_number(value: object) -> TypeGuard[int | float]:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(float(value))
-    )
+    return finite_json_number(value) is not None
 
 
 def _resolved_to_payload(
@@ -341,7 +360,7 @@ def _resolved_from_payload(data: dict[str, Any]) -> ResolvedSet | None:
             and isinstance(url, str)
             and isinstance(size, int)
             and not isinstance(size, bool)
-            and size >= 0
+            and 0 <= size <= _MAX_SAFE_INDEX_INT
         ):
             return None
         wheels.append(
@@ -364,34 +383,8 @@ def _resolved_from_payload(data: dict[str, Any]) -> ResolvedSet | None:
 
 
 def _read_json_file(path: str) -> object | None:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError:
-        return None
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            return None
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            chunk = os.read(fd, 65_536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > _MAX_INDEX_BYTES:
-                return None
-            chunks.append(chunk)
-    except OSError:
-        return None
-    finally:
-        with contextlib.suppress(OSError):
-            os.close(fd)
-    try:
-        return json.loads(b"".join(chunks).decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        return None
+    """Read a bounded regular manifest-index JSON file; ``None`` when malformed."""
+    return read_regular_json_file(path, max_bytes=_MAX_INDEX_BYTES)
 
 
 def _unlink_regular(path: str) -> None:
@@ -414,15 +407,13 @@ def _load_manifest_index(
             _unlink_regular(path)
         return None
     data = cast("dict[str, Any]", raw)
-    created = data.get("created")
-    last_used = data.get("last_used")
-    if not (_is_number(created) and _is_number(last_used)):
+    created = finite_json_number(data.get("created"))
+    last_used = finite_json_number(data.get("last_used"))
+    if created is None or last_used is None:
         _unlink_regular(path)
         return None
     current = time.time() if now is None else now
-    if (current - float(last_used)) > config.entry_idle_ttl or (
-        current - float(created)
-    ) > config.cache_ttl:
+    if (current - last_used) > config.entry_idle_ttl or (current - created) > config.cache_ttl:
         _unlink_regular(path)
         return None
     resolved = _resolved_from_payload(data)
@@ -445,9 +436,21 @@ def _write_manifest_index(
     current = time.time() if now is None else now
     created_value = current if created is None else created
     payload = _resolved_to_payload(resolved, created=created_value, last_used=current)
-    raw = (
-        json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n"
-    ).encode("utf-8")
+    try:
+        raw = (
+            json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n"
+        ).encode("utf-8")
+    except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+        raise DependencyError(
+            f"cannot encode dependency manifest index {path}: {exc}",
+            reason="manifest-index-failed",
+        ) from exc
+    if len(raw) > _MAX_INDEX_BYTES:
+        raise DependencyError(
+            f"dependency manifest index {path} is {len(raw)} bytes, "
+            f"limit is {_MAX_INDEX_BYTES} bytes",
+            reason="manifest-index-too-large",
+        )
     fd = -1
     tmp_path: str | None = None
     try:
@@ -500,12 +503,36 @@ def _verify_runtime_integrity() -> None:
         checker = _deps_integrity_module.verify_codecell_files
     state = checker(allow_unverified=True)
     if state == UNVERIFIABLE:
+        global _UNVERIFIABLE_WARNED
+        with _WARN_LOCK:
+            if _UNVERIFIABLE_WARNED:
+                return
+            _UNVERIFIABLE_WARNED = True
         warnings.warn(
             "codecell package files cannot be verified against a wheel RECORD "
-            "(editable or source install); continuing with dependency provisioning",
+            "(editable or source install); continuing with dependency provisioning "
+            "(this warning is emitted once per process)",
             RuntimeWarning,
             stacklevel=3,
         )
+
+
+def _resolve_offline_wheelhouse(
+    requirements: tuple[Requirement, ...], config: DepsConfig
+) -> ResolvedSet:
+    """Resolve from the local wheelhouse, mapping a miss to ``OfflineMiss``."""
+    try:
+        return _resolve(
+            requirements,
+            index_url=config.index_url,
+            budgets=config.budgets,
+            offline_wheelhouse=config.wheelhouse,
+        )
+    except ResolutionError as exc:
+        raise OfflineMiss(
+            f"offline mode: local wheelhouse cannot satisfy the manifest: {exc}",
+            reason="offline-miss",
+        ) from exc
 
 
 def lease_dependency_environment(
@@ -518,9 +545,10 @@ def lease_dependency_environment(
     """Resolve, provision or reuse an environment and return its lease.
 
     The caller owns the returned lease and must release it in a ``finally``
-    block.  Integrity verification of the imported codecell files runs first
-    and fails closed on a mismatch; an editable or source install (state
-    ``UNVERIFIABLE``) emits a ``RuntimeWarning`` and continues.
+    block.  Integrity verification of the imported codecell files runs on
+    each call and fails closed on a mismatch; an editable or source install
+    (state ``UNVERIFIABLE``) emits one ``RuntimeWarning`` per process
+    (attributed to the caller at ``stacklevel=3``) and continues.
     """
     config = get_dependency_config()
     if requirements is None:
@@ -541,12 +569,7 @@ def lease_dependency_environment(
             )
             return lease
         if config.wheelhouse:
-            resolved = _resolve(
-                requirements,
-                index_url=config.index_url,
-                budgets=config.budgets,
-                offline_wheelhouse=config.wheelhouse,
-            )
+            resolved = _resolve_offline_wheelhouse(requirements, config)
             lease = cache.lease_for(resolved)
             try:
                 _write_manifest_index(config, path, resolved)
@@ -566,7 +589,9 @@ def lease_dependency_environment(
     )
     lease = cache.lease_for(resolved)
     try:
-        _write_manifest_index(config, path, resolved)
+        existing = _load_manifest_index(config, path)
+        created = float(existing[1]["created"]) if existing is not None else None
+        _write_manifest_index(config, path, resolved, created=created)
     except BaseException:
         lease.release()
         raise
@@ -582,12 +607,7 @@ def _resolve_for_description(dependencies: str, *, kind: str, extra: str | None)
         if entry is not None:
             return entry[0]
         if config.wheelhouse:
-            return _resolve(
-                requirements,
-                index_url=config.index_url,
-                budgets=config.budgets,
-                offline_wheelhouse=config.wheelhouse,
-            )
+            return _resolve_offline_wheelhouse(requirements, config)
         raise OfflineMiss(
             "offline mode: no cached dependency manifest index entry exists "
             "and no local wheelhouse is configured",
@@ -634,7 +654,12 @@ def describe_for_tool_description(
     extra: str | None = None,
     max_chars: int = 1200,
 ) -> str:
-    """Compact single-paragraph variant of :func:`describe_environment`."""
+    """Compact single-paragraph variant of :func:`describe_environment`.
+
+    ``max_chars`` is validated first, before any manifest parsing, index read,
+    network access, or resolution.
+    """
+    _validate_max_chars(max_chars)
     if dependencies is not None and not isinstance(dependencies, str):
         raise TypeError("dependencies must be a str or None")
     if not _has_dependencies(dependencies):

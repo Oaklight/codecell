@@ -150,15 +150,21 @@ result = runtime.execute(
 - `dependencies` is `requirements.txt` text by default; pass
   `dependencies_kind="pyproject"` for `pyproject.toml` text
   (`[project].dependencies` plus one optional group named by
-  `dependencies_extra`). `None` or `""` keeps the existing host-interpreter
+  `dependencies_extra`). `None`, `""`, or a manifest that parses to no
+  requirements (whitespace/comments only) keeps the existing host-interpreter
   path. Only Python validators are supported; other languages raise
-  `NotImplementedError`. A refused manifest raises `ManifestRejected`.
+  `NotImplementedError`. The Python validator's interpreter command must end
+  with `-c` (for example `[python, "-c"]`); its flags are preserved and only
+  the executable is replaced by the leased interpreter. A refused manifest
+  raises `ManifestRejected`.
 - Deployment configuration is `configure_dependencies(**overrides)`, which
   wraps `load_config()` and seals the process for the rest of its life. A
   second call raises `ConfigurationSealedError` (a `DependencyError` and a
   `RuntimeError`). If it is never called, the first dependency use calls
   `load_config()` with no overrides once. `get_dependency_config()` returns the
-  sealed `DepsConfig`; later environment-variable changes are ignored.
+  sealed `DepsConfig`; later environment-variable changes are ignored. When no
+  cache directory is configured, the per-OS default root is resolved once from
+  the configuration snapshot and sealed as an absolute path.
 - `CODECELL_CACHE_DIR`, `CODECELL_OFFLINE`, `CODECELL_INDEX_URL`,
   `CODECELL_WHEELHOUSE`, `CODECELL_ENTRY_IDLE_TTL`, `CODECELL_CACHE_TTL`,
   `CODECELL_CACHE_MAX_BYTES`, `CODECELL_SWEEP_INTERVAL`,
@@ -168,13 +174,19 @@ result = runtime.execute(
 - Online resolution uses the single configured HTTPS index (PyPI by default),
   fetches wheels with SHA-256 verification, and writes an atomic cache-side
   manifest index under `<cache_root>/manifests/` keyed by the normalised
-  manifest, kind, extra, and interpreter facts. With `offline=True`, no
+  manifest, kind, extra, and interpreter facts (implementation, Python,
+  platform, ABI/SOABI, libc, free-threaded flag, and PyPy ABI). Index files
+  are capped at 4 MiB, preserve `created` when a valid entry is rewritten, and
+  are capped/evicted along with the rest of the cache. With `offline=True`, no
   network call is made: cached environments (found through that manifest
   index) and a configured local `wheelhouse` are the only sources, and a miss
-  raises `OfflineMiss`.
+  or wheelhouse resolution failure raises `OfflineMiss` (with the resolution
+  error as its cause).
 - The lease on the provisioned environment is held for the whole execution
   and released on every exit path, including timeout, cancellation, and
-  exceptions. `SubprocessRuntime` runs `[lease.interpreter, "-c", code]`.
+  exceptions. `SubprocessRuntime` runs `[lease.interpreter, *validator_flags,
+  code]`, replacing only the validator executable and keeping flags before
+  `-c`.
   `IpcSubprocessRuntime` keeps the supervisor on the host interpreter (it owns
   the protocol) and starts only the executor with the leased interpreter; the
   interpreter path is passed as a supervisor command-line argument, never in
@@ -183,12 +195,14 @@ result = runtime.execute(
 - Before provisioning, codecell verifies its own package files against the
   installed wheel `RECORD` (`verify_codecell_files(allow_unverified=True)`).
   A mismatch fails closed; editable or source installs where verification is
-  unavailable emit a `RuntimeWarning` and continue.
+  unavailable emit one `RuntimeWarning` per process and continue.
 - Describe without installing: `describe_environment(dependencies=None, *,
   kind="requirements", extra=None)` returns the interpreter facts and, when a
   manifest is given, the resolved wheel set (the compact variant is
   `describe_for_tool_description`). Offline description reads the manifest
   index or resolves from the configured wheelhouse; it never provisions.
+  `describe_for_tool_description` validates `max_chars` before any resolution
+  work.
 
 ## API
 
