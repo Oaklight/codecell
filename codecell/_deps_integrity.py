@@ -543,6 +543,11 @@ def _open_dir_nofollow(path: str, *, dir_fd: int | None = None) -> int:
     except FileNotFoundError as exc:
         raise IntegrityError(f"directory does not exist: {path}", reason="missing") from exc
     except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR) and dir_fd is None:
+            # Linux reports ENOTDIR (not ELOOP) for O_DIRECTORY|O_NOFOLLOW on a symlink.
+            with contextlib.suppress(OSError, ValueError):
+                if stat.S_ISLNK(os.lstat(path).st_mode):
+                    raise IntegrityError(f"{path} is a symlink", reason="symlink") from exc
         if exc.errno == errno.ELOOP:
             raise IntegrityError(f"{path} is a symlink", reason="symlink") from exc
         if exc.errno == errno.ENOTDIR:
@@ -657,7 +662,13 @@ def secure_mkdir(path: str, *, boundary: str | None = None) -> str:
         finally:
             os.close(fd)
         return root
-    fd = _open_dir_nofollow(current)
+    # The first existing ancestor may sit above the boundary (for example a
+    # symlinked /var on macOS), so it is opened following links; every
+    # directory created below it is opened with O_NOFOLLOW.
+    try:
+        fd = os.open(current, _O_DIR_FLAGS & ~getattr(os, "O_NOFOLLOW", 0))
+    except (OSError, ValueError) as exc:
+        raise _os_error(exc, f"directory {current}") from exc
     try:
         for name in reversed(missing):
             try:
