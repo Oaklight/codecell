@@ -548,6 +548,207 @@ side reaches across the wire.
 |---|---|---|
 | Frame integrity across a shared interpreter | #21 | Implemented: supervisor/executor split, data-only internal channel, host frames built only by the supervisor, Linux non-dumpable (supervisor, executor, and calling parent during `execute()`), Windows Job Object with fallback, bounded supervisor queues. Residual same-uid kill/parent-proc after restore, non-Linux dumpable gaps, and Windows Job Object API failure are documented in §3 |
 
+
+## 11. Dependency environments: configuration and integrity
+
+Status: the configuration and integrity module `codecell._deps_integrity` is
+implemented for epic #43 / #47. **No call site exists yet**: nothing in codecell
+calls these functions today. Wiring them into provisioning (#45) and into the
+interpreter launch path is a later step, and until then none of the guarantees
+below apply to a running cell. Tests are CI-only and were not run locally.
+
+### 11.1 Sealed deployment configuration (`load_config`, `validate_config`)
+
+`load_config(**overrides) -> DepsConfig` builds the deployment configuration
+from explicit keyword arguments and `CODECELL_*` environment variables. The
+environment, including `HOME` (`USERPROFILE` on Windows) used for `~`
+expansion, is copied into one local snapshot at call time; no later
+`os.environ` read happens. Explicit arguments win over the environment key by
+key. The returned `DepsConfig` is a frozen dataclass: there is no setter,
+assigning to a field raises `FrozenInstanceError`, and later environment
+changes are ignored. `object.__setattr__` can still bypass a frozen dataclass
+inside the same process; that is out of reach of this API.
+
+`validate_config(config) -> DepsConfig` checks every field and returns a
+normalised copy; `load_config` always calls it. **Bare `DepsConfig(...)`
+construction is not validated.** Only a config that went through
+`load_config` or `validate_config` carries the guarantees below.
+
+| Setting | Environment variable | Default | Bound |
+|---|---|---|---|
+| `cache_dir` | `CODECELL_CACHE_DIR` | per-OS cache root (`None` here) | absolute or `~` |
+| `offline` | `CODECELL_OFFLINE` | `False` | |
+| `index_url` | `CODECELL_INDEX_URL` | `None` (PyPI) | |
+| `wheelhouse` | `CODECELL_WHEELHOUSE` | `None` | absolute or `~` |
+| `entry_idle_ttl` | `CODECELL_ENTRY_IDLE_TTL` | 24 h | (0, 10 years] |
+| `cache_ttl` | `CODECELL_CACHE_TTL` | 7 days | (0, 10 years] |
+| `cache_max_bytes` | `CODECELL_CACHE_MAX_BYTES` | 2 GiB | [1, 2^50] |
+| `sweep_interval` | `CODECELL_SWEEP_INTERVAL` | 1 h | (0, 10 years] |
+| `budgets.max_packages` | `CODECELL_MAX_PACKAGES` | 64 | [1, 10000] |
+| `budgets.max_download_bytes` | `CODECELL_MAX_DOWNLOAD_BYTES` | 512 MiB | [1, 2^50] |
+| `budgets.max_unpacked_bytes` | `CODECELL_MAX_UNPACKED_BYTES` | 1 GiB | [1, 2^50] |
+| `budgets.install_timeout` | `CODECELL_INSTALL_TIMEOUT` | 300 s | (0, 24 h] |
+
+Rules, uniform for all variables:
+
+- An empty or all-whitespace environment value is treated as unset.
+- An explicit `None` argument means "use the built-in default"; the
+  environment is not consulted for that key.
+- `CODECELL_OFFLINE` accepts `1`/`true`/`yes`/`on` and `0`/`false`/`no`/`off`
+  (case-insensitive); anything else raises `ValueError`.
+- Integers are plain ASCII decimal digits: no sign, no `_`, no whitespace, no
+  non-ASCII digits, at most 20 digits. Floats must be finite and positive;
+  overflow and out-of-bound values raise `ValueError`.
+- `cache_dir` and `wheelhouse` must be absolute or start with `~` / `~/`
+  (expanded from the snapshot). Relative paths and `~user` are rejected.
+- `wheelhouse` must exist and passes the same safety check as the cache root
+  (section 11.2): not a symlink, owned by the current euid, not group- or
+  world-writable on POSIX.
+- `index_url` must be `http`/`https` with a host. `http` is accepted only for
+  `localhost`, `127.0.0.1`, and `::1`. Userinfo, a fragment, whitespace,
+  control characters, backslashes, and non-ASCII characters are rejected. The
+  stored value is rebuilt from the parsed components (lowercase scheme and
+  host).
+- `offline=True` together with `index_url` raises `ValueError`
+  (conflicting settings). Offline mode with neither a cache directory nor a
+  wheelhouse is allowed; a cache miss fails later.
+- Unknown override keys and unknown budget fields raise `ValueError`.
+  Passing both `budgets` and an individual budget field raises `ValueError`.
+  A mapping passed as `budgets` is copied.
+
+### 11.2 Cache directory safety (`check_cache_root`, `secure_mkdir`, `secure_tree_perms`)
+
+Properties checked today on POSIX:
+
+- `check_cache_root(path, *, boundary=None)`: the root must be a real
+  directory (opened with `O_DIRECTORY|O_NOFOLLOW`, so a symlink is refused),
+  owned by the current euid, and not group- or world-writable. Every ancestor
+  **below the boundary** must satisfy the same rules. The boundary defaults to
+  the user's home directory from the account database. The boundary itself and
+  everything above it (`/`, `/home`, `/tmp`) are not checked, so a root outside
+  the home directory has only its own component checked. The ancestor walk is
+  path-based and point-in-time.
+- `secure_mkdir(path, *, boundary=None)`: creates missing directories 0700
+  with `mkdir(dir_fd=...)` below an opened parent and fixes the mode with
+  `fchmod` on an `O_NOFOLLOW` descriptor (no path-based `chmod`). An existing
+  root must pass `check_cache_root` and is set to 0700 through a descriptor.
+  The first pre-existing ancestor is opened following links and is never
+  modified.
+- `secure_tree_perms(path)`: sets directories to 0700 and regular files to
+  0600 through descriptors, skips symlinks without following them, refuses
+  FIFOs, sockets and devices (`special`) and foreign-owned entries (`owner`).
+  Documented exception: a file that already has the owner-exec bit (venv `bin`
+  entries) becomes 0700. It applies only to trees codecell creates.
+
+Windows: only the symlink/junction (reparse point) and directory checks apply
+to the root. ACLs and ownership are not inspected and `secure_tree_perms` is a
+no-op; deployments on Windows must set the ACL themselves. Windows and macOS
+code paths are written carefully but have not been exercised; development
+verification is Linux only.
+
+Failures raise `IntegrityError` with `.reason` one of `missing`, `symlink`,
+`not_directory`, `owner`, `permissions`, `special`, `unreadable`, `bad_path`.
+
+### 11.3 Cache-entry manifest (`write_entry_manifest`, `read_entry_manifest`, `touch_entry_manifest`, `verify_cache_entry`)
+
+The canonical manifest is `MANIFEST_NAME = "manifest.json"` in the cache entry
+directory. It is the single source of truth; the cache owner (#45/#51) calls
+these functions and does not write its own manifest:
+
+```json
+{"format": 1, "created": 1700000000.5, "last_used": 1700000000.5, "key": "<string>",
+ "files": [
+   {"path": "<relative posix path>", "sha256": "<64 lowercase hex>", "size": 123},
+   {"path": "<relative posix path>", "symlink": "<relative target text or 'external'>"}
+ ]}
+```
+
+Extra top-level keys supplied through `extra` are kept. `files` is sorted by
+`path`. Every regular file and every symlink (file or directory) in the entry
+tree is listed, **including `*.pyc` and `__pycache__` contents**; only the
+entry-root `manifest.json` and entry-root `.manifest-*.tmp` leftovers are
+outside the list. Symlinks are recorded, never followed. A symlink record has
+no hash. Its target text is recorded only when the target is relative and
+stays inside the entry (lexical check), otherwise the literal `"external"` is
+recorded, so no absolute path leaks and the manifest is deterministic across
+builds.
+
+- `write_entry_manifest(path, *, key="", extra=None)` removes stale
+  `.manifest-*.tmp` files, hashes the tree, and writes the manifest as a 0600
+  temp file, fsync, `os.replace`. `extra` is validated (string keys, finite
+  JSON values, no reserved keys) and deep-copied. Call it only after
+  provisioning, including a pre-compile, is finished.
+- `read_entry_manifest(path)` is the strict reader: finite numbers only (NaN
+  and Infinity are rejected), duplicate JSON keys, duplicate or unsorted
+  paths, absolute, `..`, `.`, empty-segment, NUL, backslash, drive-letter and
+  any `:`-containing segments are rejected, as is a symlinked or non-regular
+  `manifest.json`.
+- `touch_entry_manifest(path, now)` reads strictly, sets `last_used`, and
+  rewrites atomically. It does not re-hash.
+- `verify_cache_entry(path)` requires **exact set equality**: every file and
+  symlink on disk is listed and every listed record exists with the same kind.
+  Files are re-hashed (and their size compared); symlinks are re-read with
+  `readlink` and compared in the same representation. Symlinks are never
+  followed, FIFOs/sockets/devices are refused without being opened, a
+  symlinked entry root is refused, and every `OSError`/`ValueError` is
+  converted to `IntegrityError`. A listed `external` symlink (for example a
+  venv `bin/python` to the host interpreter) is accepted only when listed; the
+  manifest cannot pin what an external target points to.
+
+Bytecode is hashed and listed like any file, because an unchecked-hash or
+sourceless `.pyc` is an import path. The tree must therefore be stable after
+the manifest is written: provisioning must be followed by a pre-compile, and
+the launcher integration (a later step) will set `PYTHONDONTWRITEBYTECODE=1`
+and `-B` so runs do not add bytecode.
+
+`.reason` is one of `missing`, `mismatch`, `unlisted`, `symlink`, `special`,
+`not_directory`, `bad_manifest`, `bad_path`, `unreadable`. An unlisted symlink
+and any retargeted, replaced or added symlink report `symlink`.
+
+Verification is point-in-time and detection only. A same-uid process can
+rewrite a cache entry between verification and use, or rewrite the manifest
+together with the files.
+
+### 11.4 codecell module integrity (`verify_codecell_files`)
+
+`verify_codecell_files(*, allow_unverified=False, tolerate_bytecode=True)`
+compares the imported `codecell` package with the wheel `RECORD` in
+`codecell-*.dist-info` (rows `path,sha256=<urlsafe-base64>,size`, parsed with
+`csv.reader`). It returns a tri-state: `VERIFIED` or `UNVERIFIABLE`, and raises
+`IntegrityError` on a mismatch.
+
+- `UNVERIFIABLE`: no distribution or no `RECORD`, an editable or source-tree
+  install, a `RECORD` without `codecell/` rows, or a distribution whose
+  `codecell` directory realpath differs from `dirname(codecell.__file__)`
+  (some other copy would be verified). With the default
+  `allow_unverified=False` this raises `IntegrityError(reason="unverifiable")`;
+  with `True` it returns `UNVERIFIABLE`.
+- Every `codecell/` row is checked, whatever its file type. `.pyc` rows
+  without a digest (as pip writes them) are accepted.
+- Files under the package directory that `RECORD` does not list raise
+  `unlisted`; symlinks raise `symlink`. Bytecode under `__pycache__` that
+  `RECORD` does not list is what a running Python writes when
+  `PYTHONDONTWRITEBYTECODE` is unset: it is tolerated by default
+  (`tolerate_bytecode=True`) and refused as `unlisted_bytecode` when set to
+  `False`. A `.pyc` outside `__pycache__` is always `unlisted`.
+
+This is detection, not prevention: an attacker who can rewrite both a module
+and the `RECORD` digest defeats it. OS-enforced read-only installation
+requires #30 and the 0.4 container/namespace backend.
+
+### 11.5 TOCTOU and what is not enforced
+
+`verify_cache_entry` and `verify_codecell_files` are intended to run
+immediately before an interpreter launch; **that wiring is a later step and
+does not exist yet**. Once wired, there is still a time-of-check/time-of-use
+window: a same-uid, non-sandboxed process can rewrite files in the cache or in
+the codecell installation after verification and before use. Preventing that
+needs an OS-enforced read-only view or a separate namespace (#30 and the 0.4
+container/namespace backend). User code and dependency manifests cannot change
+a `load_config` result through this API: it is a frozen object with no setter.
+See `THREAT_MODEL.md` section 12 for the enforced / detected / not-enforced
+table.
+
 ## 12. Dependency environment description (#46)
 
 `codecell._deps_describe` renders the execution environment from the running
