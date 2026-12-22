@@ -603,31 +603,47 @@ interpreter or its site-packages.
 
 ### Entry manifest
 
-`manifest.json` (`ENTRY_MANIFEST_NAME`) is written in the entry directory and
-then the `building` marker is removed (publish). Venvs are not relocatable, so
-the venv is built directly at its final path `envs/<key>/venv` under the
-per-key lock; entry-point script shebangs and `activate` scripts therefore
-contain the final interpreter path. Wheel-provided scripts work because paths
-are final; `python -m` is always safe. Version 1 fields: `version` (`1`), `key`
-(full 64-hex digest whose first 24 characters name the directory), `key_inputs`
-(`format_version`, `implementation`, `python`, `platform`, `abi`, `libc`,
-`pip_version`, `spec_hash`, `wheel_digests`), `created`, `last_used`,
-`interpreter` (relative path), `wheels` (name, version, filename, sha256), and
-`files`. `created`/`last_used` must be finite numbers (non-finite manifests
-are discarded). `files` lists every file below the entry except `manifest.json`
-and the root `building` marker, sorted by POSIX-style relative path, with
-`sha256` and `size`; a POSIX symlink is recorded with the SHA-256 and length of
-its target text plus a `symlink` field holding the relative target when it
-stays inside the entry or `"external"` for absolute/escaping targets (never
-the raw absolute path). Manifest write/replace failures raise `DependencyError`
-(`reason="manifest-write-failed"`). Module #47 verifies this list for
-`verify_cache_entry`.
+`manifest.json` uses the canonical entry-manifest API from `_deps_integrity`
+(see §11.3; the cache owner does not define a separate format). Publish removes
+the `building` marker first, then calls `write_entry_manifest(entry_dir,
+key=<full key>, extra={...})`; because the canonical writer scans every path
+except `manifest.json`, the marker must be gone before hashing. `created` and
+`last_used` are then stamped from the cache clock (`time_fn`) by reading the
+canonical manifest and atomically replacing it, so injected clocks stay
+deterministic for TTLs; the canonical `files` list is unchanged. Venvs are not
+relocatable, so the venv is built directly at its final path `envs/<key>/venv`
+under the per-key lock; entry-point script shebangs and `activate` scripts
+therefore contain the final interpreter path. Wheel-provided scripts work
+because paths are final; `python -m` is always safe. Extra top-level keys are
+`version` (`1`), `key_inputs` (`format_version`, `implementation`, `python`,
+`platform`, `abi`, `libc`, `pip_version`, `spec_hash`, `wheel_digests`),
+`interpreter` (relative path), and `wheels` (name, version, filename, sha256).
+Canonical fields are `format` (`1`), `created`, `last_used`, `key` (full
+64-hex digest whose first 24 characters name the directory), and `files`.
+`files` lists every regular file and symlink below the entry except the root
+`manifest.json`, including bytecode, sorted by POSIX-style relative path.
+Regular files carry `sha256` and `size`; symlinks carry only `symlink` holding
+the relative target when it stays inside the entry or `"external"` for
+absolute/escaping targets (never the raw absolute path).
+`read_entry_manifest` validates strictly and non-finite timestamps invalidate
+an entry. Manifest write/replace failures raise `DependencyError`
+(`reason="manifest-write-failed"`), including canonical tree/write
+`IntegrityError` during publish. `verify_cache_entry` checks the list
+(§11.3).
 
 ### Provisioning (atomic, wheel-only)
 
-1. A cache hit requires a valid manifest whose full key is recomputed from
-   `key_inputs`, whose 24-hex prefix matches the directory name, an existing
-   interpreter, and neither TTL expired; it updates `last_used`.
+1. A cache hit requires a valid canonical manifest whose full key is recomputed
+   from `key_inputs`, whose 24-hex prefix matches the directory name, an
+   existing interpreter, and neither TTL expired. Before reuse the entry is
+   verified with `verify_cache_entry` (re-hashing the whole tree on every
+   unleased hit; point-in-time), then `last_used` is updated via
+   `touch_entry_manifest`. On `IntegrityError` the entry is discarded and
+   rebuilt once; if verification still fails after the rebuild,
+   `DependencyError` is raised with `reason="integrity-failed"`. Entries with
+   a live lease skip re-verification on hit because their transient `inuse/`
+   markers are inside the entry; a new lease verifies before its marker is
+   written.
 2. A miss in offline mode requires every wheel to exist in
    `config.wheelhouse`; otherwise `OfflineMiss` is raised before any fetch or
    network attempt. Offline mode ignores an injected `WheelSource` and uses
@@ -696,8 +712,9 @@ the raw absolute path). Manifest write/replace failures raise `DependencyError`
    Concurrent callers wait for the winner and reuse the finished entry. Locks
    do not use `fcntl`; lock I/O errors raise `DependencyError`
    (`reason="cache-lock-error"`).
-8. On success the manifest is written in the entry directory and then the
-   `building` marker is removed (publish). Readers and sweep ignore entries
+8. On success the `building` marker is removed and then the canonical manifest
+   is written with `write_entry_manifest` (publish); an entry without a valid
+   manifest is treated as a miss. Readers and sweep ignore entries
    that contain a `building` marker; a leftover directory whose marker is
    older than `lock_stale_seconds` is an orphan and is removed by sweep or the
    next provisioning run. On any failure after the entry directory is created
@@ -870,7 +887,9 @@ Failures raise `IntegrityError` with `.reason` one of `missing`, `symlink`,
 
 The canonical manifest is `MANIFEST_NAME = "manifest.json"` in the cache entry
 directory. It is the single source of truth; the cache owner (#45/#51) calls
-these functions and does not write its own manifest:
+these functions and does not define its own manifest format (it stamps
+`created`/`last_used` from its injected clock after `write_entry_manifest`,
+keeping the canonical `files` list):
 
 ```json
 {"format": 1, "created": 1700000000.5, "last_used": 1700000000.5, "key": "<string>",
@@ -921,6 +940,12 @@ and `-B` so runs do not add bytecode.
 `.reason` is one of `missing`, `mismatch`, `unlisted`, `symlink`, `special`,
 `not_directory`, `bad_manifest`, `bad_path`, `unreadable`. An unlisted symlink
 and any retargeted, replaced or added symlink report `symlink`.
+
+The cache owner runs `verify_cache_entry` on unleased cache hits and after
+publishing; a mismatch discards the entry and rebuilds once, and a second
+failure raises `DependencyError` (`reason="integrity-failed"`). Active leases
+put transient `inuse/` markers inside the entry, so leased hits skip the
+set-equality check.
 
 Verification is point-in-time and detection only. A same-uid process can
 rewrite a cache entry between verification and use, or rewrite the manifest

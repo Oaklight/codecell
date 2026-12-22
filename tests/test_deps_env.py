@@ -38,17 +38,18 @@ from codecell._deps_env import (
     _read_manifest,
     _remove_entry,
     _runtime_key_inputs,
-    _symlink_record,
     _validate_wheelhouse,
     _write_manifest,
     _zip_member_parts,
     default_cache_root,
 )
+from codecell._deps_integrity import read_entry_manifest, write_entry_manifest
 from codecell._deps_types import (
     BudgetExceeded,
     Budgets,
     DependencyError,
     DepsConfig,
+    IntegrityError,
     OfflineMiss,
     ResolvedSet,
     ResolvedWheel,
@@ -105,6 +106,8 @@ _ENSUREPIP_TESTS = frozenset(
         "test_build_uses_final_path_for_console_script_pip",
         "test_building_marker_is_ignored_then_removed_as_orphan",
         "test_build_cleanup_on_keyboard_interrupt",
+        "test_tampered_cache_entry_is_rebuilt",
+        "test_integrity_failure_after_rebuild_raises",
     }
 )
 
@@ -222,6 +225,7 @@ def test_cache_miss_then_hit_updates_last_used_and_manifest(tmp_path: Path) -> N
     entry = entries[0]
     manifest_path = entry / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["format"] == 1
     assert manifest["version"] == 1
     expected_inputs = _key_inputs(resolved)
     runtime = _runtime_key_inputs()
@@ -249,9 +253,11 @@ def test_cache_miss_then_hit_updates_last_used_and_manifest(tmp_path: Path) -> N
     paths = [record["path"] for record in manifest["files"]]
     assert paths == sorted(paths)
     assert "manifest.json" not in paths
+    assert "building" not in paths
     module_record = next(
         record for record in manifest["files"] if record["path"].endswith("site-packages/mymod.py")
     )
+    assert set(module_record) == {"path", "sha256", "size"}
     assert module_record["sha256"] == hashlib.sha256(b"X = 42\n").hexdigest()
     assert module_record["size"] == len(b"X = 42\n")
     clock.advance(120)
@@ -260,6 +266,53 @@ def test_cache_miss_then_hit_updates_last_used_and_manifest(tmp_path: Path) -> N
     assert updated["created"] == manifest["created"]
     assert updated["last_used"] == clock.now
     assert len(list(envs.iterdir())) == 1
+
+
+@requires_ensurepip
+def test_tampered_cache_entry_is_rebuilt(tmp_path: Path) -> None:
+    wheelhouse = tmp_path / "wheels"
+    wheel = _make_wheel(wheelhouse)
+    clock = FakeClock()
+    cache = EnvironmentCache(
+        _config(tmp_path / "cache", wheelhouse=str(wheelhouse)), time_fn=clock
+    )
+    resolved = _resolved(wheel)
+    interpreter = cache.interpreter_for(resolved)
+    entry = _only_entry(cache)
+    module = next(path for path in entry.rglob("mymod.py") if "site-packages" in path.parts)
+    module.write_text("TAMPERED = True\n", encoding="utf-8")
+    assert cache.interpreter_for(resolved) == interpreter
+    assert module.read_text(encoding="utf-8") == "X = 42\n"
+    assert len(list((Path(cache.cache_root) / "envs").iterdir())) == 1
+
+
+@requires_ensurepip
+def test_integrity_failure_after_rebuild_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    wheelhouse = tmp_path / "wheels"
+    wheel = _make_wheel(wheelhouse)
+    cache = EnvironmentCache(
+        _config(tmp_path / "cache", wheelhouse=str(wheelhouse)), time_fn=FakeClock()
+    )
+    resolved = _resolved(wheel)
+    cache.interpreter_for(resolved)
+    real_verify = deps_env.verify_cache_entry
+    calls = 0
+
+    def flaky_verify(entry_dir: str) -> None:
+        nonlocal calls
+        calls += 1
+        if calls <= 2:
+            raise IntegrityError("tampered", reason="mismatch")
+        real_verify(entry_dir)
+
+    monkeypatch.setattr(deps_env, "verify_cache_entry", flaky_verify)
+    with pytest.raises(DependencyError) as excinfo:
+        cache.interpreter_for(resolved)
+    assert excinfo.value.reason == "integrity-failed"
+    assert calls == 2
+    assert list((Path(cache.cache_root) / "envs").iterdir()) == []
 
 
 @requires_ensurepip
@@ -1325,19 +1378,19 @@ def _write_manual_entry(
     inputs = _key_inputs(resolved)
     entry = root / "envs" / _cache_key(inputs)
     entry.mkdir(parents=True, exist_ok=True)
-    _write_manifest(
+    manifest = write_entry_manifest(
         str(entry),
-        {
+        key=_cache_key_hash(inputs),
+        extra={
             "version": 1,
-            "key": _cache_key_hash(inputs),
             "key_inputs": inputs,
-            "created": created,
-            "last_used": last_used,
             "interpreter": "venv/bin/python",
             "wheels": [],
-            "files": [],
         },
     )
+    manifest["created"] = created
+    manifest["last_used"] = last_used
+    _write_manifest(str(entry), manifest)
     return entry
 
 
@@ -1635,38 +1688,45 @@ def test_write_manifest_replace_error_wraps(
 def test_manifest_rejects_non_finite_timestamps(tmp_path: Path) -> None:
     entry = tmp_path / "entry"
     entry.mkdir()
+    base: dict[str, object] = {
+        "format": 1,
+        "key": "a" * 64,
+        "key_inputs": {},
+        "created": 1.0,
+        "last_used": 2.0,
+        "files": [],
+    }
+    (entry / "manifest.json").write_text(json.dumps(base), encoding="utf-8")
+    assert _read_manifest(str(entry)) == base
     for field, value in (("created", float("nan")), ("last_used", float("inf"))):
-        data: dict[str, object] = {
-            "version": 1,
-            "key": "a" * 64,
-            "key_inputs": {},
-            "created": 1.0,
-            "last_used": 2.0,
-            "files": [],
-        }
+        data = dict(base)
         data[field] = value
         (entry / "manifest.json").write_text(json.dumps(data), encoding="utf-8")
         assert _read_manifest(str(entry)) is None
 
 
 @pytest.mark.skipif(os.name != "posix", reason="symlink creation")
-def test_symlink_record_hides_external_target(tmp_path: Path) -> None:
+def test_manifest_symlink_record_hides_external_target(tmp_path: Path) -> None:
     root = tmp_path / "root"
     root.mkdir()
     outside = tmp_path / "outside"
     outside.write_text("x", encoding="utf-8")
-    absolute = root / "absolute"
-    absolute.symlink_to(outside)
-    record = _symlink_record(str(root), str(absolute))
-    assert record["symlink"] == "external"
-    assert str(tmp_path) not in json.dumps(record)
+    (root / "absolute").symlink_to(outside)
     (root / "inside").write_text("y", encoding="utf-8")
-    relative = root / "relative"
-    relative.symlink_to("inside")
-    assert _symlink_record(str(root), str(relative))["symlink"] == "inside"
-    escaping = root / "escaping"
-    escaping.symlink_to("../outside")
-    assert _symlink_record(str(root), str(escaping))["symlink"] == "external"
+    (root / "relative").symlink_to("inside")
+    (root / "escaping").symlink_to("../outside")
+    write_entry_manifest(str(root))
+    manifest = read_entry_manifest(str(root))
+    records = {record["path"]: record for record in manifest["files"]}
+    assert records["absolute"] == {"path": "absolute", "symlink": "external"}
+    assert records["relative"] == {"path": "relative", "symlink": "inside"}
+    assert records["escaping"] == {"path": "escaping", "symlink": "external"}
+    assert records["inside"] == {
+        "path": "inside",
+        "sha256": hashlib.sha256(b"y").hexdigest(),
+        "size": 1,
+    }
+    assert str(tmp_path) not in json.dumps(manifest)
 
 
 def test_fetch_receives_remaining_time_and_bytes_and_enforces_copy_cap(

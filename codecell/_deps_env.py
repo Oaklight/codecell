@@ -27,20 +27,26 @@ Design
   Python major.minor or platform does not match the running interpreter is
   rejected (``interpreter-mismatch``).
 
-* ``manifest.json`` (``ENTRY_MANIFEST_NAME``) is written last in the entry
-  directory and then the ``building`` marker is removed atomically (publish).
-  Venvs are not relocatable, so the venv is built directly at its final path
-  ``envs/<key>/venv`` under the per-key lock: entry-point script shebangs and
-  ``activate`` scripts point at the final interpreter path, and wheel-provided
-  scripts work without rewriting.  ``python -m`` is always safe.  Readers and
-  sweep ignore entries containing ``building``; a leftover directory whose
-  marker is older than ``lock_stale_seconds`` is an orphan and is removed.  On
-  any failure (including ``KeyboardInterrupt``) the whole entry directory is
-  removed.  Its format (version 1) is::
+* ``manifest.json`` uses the canonical entry-manifest API from
+  ``_deps_integrity`` (``write_entry_manifest``; no separate format).  The
+  ``building`` marker is removed first so it is not part of the hashed tree,
+  then the manifest is written; ``created`` and ``last_used`` are stamped with
+  the cache clock immediately afterwards so an injected clock stays
+  deterministic.  Venvs are not relocatable, so the venv is built directly at
+  its final path ``envs/<key>/venv`` under the per-key lock: entry-point script
+  shebangs and ``activate`` scripts point at the final interpreter path, and
+  wheel-provided scripts work without rewriting.  ``python -m`` is always
+  safe.  Readers and sweep ignore entries containing ``building``; a leftover
+  directory whose marker is older than ``lock_stale_seconds`` is an orphan and
+  is removed.  On any failure (including ``KeyboardInterrupt``) the whole
+  entry directory is removed.  Its format (canonical format 1) is::
 
       {
-        "version": 1,
+        "format": 1,
+        "created": 1700000000.0,
+        "last_used": 1700000100.0,
         "key": "<sha256 hex>",
+        "version": 1,
         "key_inputs": {
           "format_version": 2,
           "implementation": "cpython",
@@ -52,8 +58,6 @@ Design
           "spec_hash": "<sha256 hex>",
           "wheel_digests": "<sha256 hex>"
         },
-        "created": 1700000000.0,
-        "last_used": 1700000100.0,
         "interpreter": "venv/bin/python",
         "wheels": [
           {"name": "pkg", "version": "1.0", "filename": "pkg-1.0-py3-none-any.whl",
@@ -61,17 +65,23 @@ Design
         ],
         "files": [
           {"path": "venv/lib/python3.12/site-packages/pkg.py",
-           "sha256": "<sha256 hex>", "size": 123}
+           "sha256": "<sha256 hex>", "size": 123},
+          {"path": "venv/bin/python3", "symlink": "external"}
         ]
       }
 
-  Every file below the entry except ``manifest.json`` and the root
-  ``building`` marker is listed, sorted by POSIX-style relative path.  A POSIX
-  symlink is listed with the SHA-256 and length of its target text and an
-  extra ``"symlink"`` field that contains the relative target when it stays
-  inside the entry, or ``"external"`` for absolute/escaping targets (never
-  the raw absolute path).  Non-finite timestamps invalidate an entry.
-  Module #47 verifies this list.
+  Every file and symlink below the entry except the root ``manifest.json`` is
+  listed, including bytecode, sorted by POSIX-style relative path.  Regular
+  files have ``path``, ``sha256`` and ``size``; a symlink has ``path`` and
+  ``symlink`` holding the relative target when it stays inside the entry or
+  ``"external"`` for absolute/escaping targets (never the raw absolute path).
+  ``read_entry_manifest`` validates strictly and non-finite timestamps
+  invalidate an entry.  Cache hits are verified with ``verify_cache_entry``
+  (exact set equality over the tree) before reuse; a mismatch discards the
+  entry and rebuilds once, and a verification failure after rebuilding raises
+  ``DependencyError`` (``reason="integrity-failed"``).  Entries with a live
+  lease are not re-verified on hit because their transient ``inuse/`` markers
+  are inside the entry; a new lease verifies before attaching its marker.
 
 * TTL sweep uses two clocks and the intersection rule: an entry survives only
   while ``now - last_used <= entry_idle_ttl`` **and**
@@ -176,18 +186,26 @@ import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Protocol
 
+from ._deps_integrity import (
+    MANIFEST_NAME,
+    read_entry_manifest,
+    touch_entry_manifest,
+    verify_cache_entry,
+    write_entry_manifest,
+)
 from ._deps_types import (
     BudgetExceeded,
     DependencyError,
     DepsConfig,
+    IntegrityError,
     OfflineMiss,
     ResolvedSet,
     ResolvedWheel,
 )
 
-#: Name of the per-entry manifest inside each cached environment (format in
-#: the module docstring).
-ENTRY_MANIFEST_NAME = "manifest.json"
+#: Name of the per-entry manifest inside each cached environment (canonical
+#: name from ``_deps_integrity``).
+ENTRY_MANIFEST_NAME = MANIFEST_NAME
 
 _MANIFEST_VERSION = 1
 _KEY_FORMAT_VERSION = 2
@@ -802,29 +820,13 @@ def _building_age(entry_dir: str, now: float) -> float | None:
 
 
 def _read_manifest(entry_dir: str) -> dict[str, Any] | None:
+    """Read the canonical entry manifest; ``None`` while building or invalid."""
     if _is_building(entry_dir):
         return None
-    path = os.path.join(entry_dir, ENTRY_MANIFEST_NAME)
     try:
-        with open(path, encoding="utf-8") as handle:
-            data = json.load(handle)
-    except (OSError, ValueError):
+        return read_entry_manifest(entry_dir)
+    except IntegrityError:
         return None
-    if not isinstance(data, dict):
-        return None
-    for field in ("created", "last_used"):
-        value = data.get(field)
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, (int, float))
-            or not math.isfinite(float(value))
-        ):
-            return None
-    if not isinstance(data.get("key"), str):
-        return None
-    if not isinstance(data.get("files"), list):
-        return None
-    return data
 
 
 def _manifest_matches_key(
@@ -843,7 +845,13 @@ def _manifest_matches_key(
 
 
 def _write_manifest(entry_dir: str, data: Mapping[str, Any]) -> None:
-    payload = json.dumps(data, sort_keys=True, indent=1).encode("utf-8") + b"\n"
+    """Atomically rewrite a canonical manifest dict.
+
+    Used after ``write_entry_manifest`` to stamp ``created``/``last_used`` with
+    the injected cache clock.  The manifest shape comes from the canonical
+    writer and strict reader; this helper only replaces the file atomically.
+    """
+    payload = json.dumps(data, sort_keys=True, indent=1, allow_nan=False).encode("utf-8") + b"\n"
     tmp_path = ""
     try:
         fd, tmp_path = tempfile.mkstemp(prefix=".manifest-", suffix=".tmp", dir=entry_dir)
@@ -900,60 +908,6 @@ def _sha256_file(path: str) -> str:
         while chunk := handle.read(_HASH_CHUNK):
             digest.update(chunk)
     return digest.hexdigest()
-
-
-def _symlink_target_is_external(root: str, path: str, target: str) -> bool:
-    if os.path.isabs(target):
-        return True
-    joined = os.path.normpath(os.path.join(os.path.dirname(path), target))
-    try:
-        return os.path.commonpath([os.path.realpath(root), os.path.abspath(joined)]) != (
-            os.path.realpath(root)
-        )
-    except ValueError:
-        return True
-
-
-def _symlink_record(root: str, path: str) -> dict[str, Any]:
-    target = os.readlink(path)
-    raw = os.fsencode(target)
-    rel = os.path.relpath(path, root).replace(os.sep, "/")
-    shown = "external" if _symlink_target_is_external(root, path, target) else target
-    return {
-        "path": rel,
-        "sha256": hashlib.sha256(raw).hexdigest(),
-        "size": len(raw),
-        "symlink": shown,
-    }
-
-
-def _hash_tree(root: str) -> list[dict[str, Any]]:
-    files: list[dict[str, Any]] = []
-    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
-        dirnames.sort()
-        filenames.sort()
-        for name in list(dirnames):
-            path = os.path.join(dirpath, name)
-            if os.path.islink(path):
-                dirnames.remove(name)
-                files.append(_symlink_record(root, path))
-        for name in filenames:
-            path = os.path.join(dirpath, name)
-            rel = os.path.relpath(path, root).replace(os.sep, "/")
-            if rel in (ENTRY_MANIFEST_NAME, _BUILDING_MARKER):
-                continue
-            if os.path.islink(path):
-                files.append(_symlink_record(root, path))
-                continue
-            digest = hashlib.sha256()
-            size = 0
-            with open(path, "rb") as handle:
-                while chunk := handle.read(_HASH_CHUNK):
-                    digest.update(chunk)
-                    size += len(chunk)
-            files.append({"path": rel, "sha256": digest.hexdigest(), "size": size})
-    files.sort(key=lambda record: record["path"])
-    return files
 
 
 def _on_rm_error(func: Callable[..., Any], path: str, _exc: Any) -> None:
@@ -2237,26 +2191,6 @@ class EnvironmentCache:
                 )
             shutil.rmtree(wheels_dir, ignore_errors=True)
             self._remaining_budget(deadline, "writing entry manifest")
-            now = self._time()
-            manifest: dict[str, Any] = {
-                "version": _MANIFEST_VERSION,
-                "key": full_key,
-                "key_inputs": dict(key_inputs),
-                "created": now,
-                "last_used": now,
-                "interpreter": interp_rel,
-                "wheels": [
-                    {
-                        "name": wheel.name,
-                        "version": wheel.version,
-                        "filename": wheel.filename,
-                        "sha256": wheel.sha256,
-                    }
-                    for wheel in resolved.wheels
-                ],
-                "files": _hash_tree(entry_dir),
-            }
-            _write_manifest(entry_dir, manifest)
             try:
                 os.unlink(_building_marker_path(entry_dir))
             except OSError as exc:
@@ -2264,6 +2198,38 @@ class EnvironmentCache:
                     f"cannot publish cache entry {entry_dir}: {exc}",
                     reason="publish-failed",
                 ) from exc
+            try:
+                manifest = write_entry_manifest(
+                    entry_dir,
+                    key=full_key,
+                    extra={
+                        "version": _MANIFEST_VERSION,
+                        "key_inputs": dict(key_inputs),
+                        "interpreter": interp_rel,
+                        "wheels": [
+                            {
+                                "name": wheel.name,
+                                "version": wheel.version,
+                                "filename": wheel.filename,
+                                "sha256": wheel.sha256,
+                            }
+                            for wheel in resolved.wheels
+                        ],
+                    },
+                )
+            except IntegrityError as exc:
+                raise DependencyError(
+                    f"cannot write manifest in {entry_dir}: {exc}",
+                    reason="manifest-write-failed",
+                ) from exc
+            # The canonical writer stamps wall-clock time; override the
+            # timestamps with the injected cache clock so TTL tests using
+            # ``time_fn`` stay deterministic.
+            now = self._time()
+            updated = dict(manifest)
+            updated["created"] = now
+            updated["last_used"] = now
+            _write_manifest(entry_dir, updated)
             published = True
         finally:
             if not published and entry_started:
@@ -2271,10 +2237,14 @@ class EnvironmentCache:
                     _remove_entry(entry_dir)
             shutil.rmtree(wheels_staging, ignore_errors=True)
 
-    def _touch(self, entry_dir: str, manifest: Mapping[str, Any]) -> None:
-        updated = dict(manifest)
-        updated["last_used"] = self._time()
-        _write_manifest(entry_dir, updated)
+    def _touch(self, entry_dir: str) -> None:
+        try:
+            touch_entry_manifest(entry_dir, self._time())
+        except IntegrityError as exc:
+            raise DependencyError(
+                f"cannot update manifest in {entry_dir}: {exc}",
+                reason="manifest-write-failed",
+            ) from exc
 
     def _ensure_entry(self, resolved: ResolvedSet, *, lease: Lease | None = None) -> str:
         key_inputs = _key_inputs(resolved)
@@ -2320,10 +2290,25 @@ class EnvironmentCache:
                         and os.path.isfile(interpreter)
                         and (leased or not self._is_expired(manifest, now))
                     ):
-                        self._touch(entry_dir, manifest)
-                        if lease is not None:
-                            lease._attach()
-                        return interpreter
+                        verified = True
+                        # Active leases add transient inuse/ markers inside the
+                        # entry, so exact set verification is only meaningful
+                        # without a live lease.  A new lease verified before
+                        # Lease._attach() wrote its marker.
+                        if not leased:
+                            try:
+                                verify_cache_entry(entry_dir)
+                            except IntegrityError:
+                                verified = False
+                        if verified:
+                            self._touch(entry_dir)
+                            if lease is not None:
+                                lease._attach()
+                            return interpreter
+                        # Tampered or inconsistent cached entry: discard it and
+                        # fall through to rebuild once.
+                        if os.path.lexists(entry_dir):
+                            _remove_entry(entry_dir)
                     if leased and os.path.lexists(entry_dir):
                         raise DependencyError(
                             f"cache entry {key} is leased by an active run and cannot be rebuilt",
@@ -2336,6 +2321,16 @@ class EnvironmentCache:
                     self._build_and_install(
                         full_key, key, key_inputs, resolved, entry_dir, interp_rel
                     )
+                    try:
+                        verify_cache_entry(entry_dir)
+                    except IntegrityError as exc:
+                        with contextlib.suppress(DependencyError):
+                            _remove_entry(entry_dir)
+                        raise DependencyError(
+                            f"cache entry {key} failed integrity verification "
+                            f"after rebuild: {exc}",
+                            reason="integrity-failed",
+                        ) from exc
                     if lease is not None:
                         lease._attach()
                     return interpreter
