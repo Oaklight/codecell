@@ -20,7 +20,14 @@ from pathlib import Path
 
 import pytest
 
-from codecell._deps_env import EnvironmentCache, _zip_member_parts, default_cache_root
+from codecell._deps_env import (
+    EnvironmentCache,
+    _cache_key,
+    _key_inputs,
+    _validate_wheelhouse,
+    _zip_member_parts,
+    default_cache_root,
+)
 from codecell._deps_types import (
     BudgetExceeded,
     Budgets,
@@ -148,11 +155,15 @@ def test_cache_miss_then_hit_updates_last_used_and_manifest(tmp_path: Path) -> N
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["version"] == 1
     assert manifest["key"] == entry.name
+    expected_wheel_digests = hashlib.sha256(
+        f"mymod==1.0.0|{wheel.filename}|{wheel.sha256}\n".encode()
+    ).hexdigest()
     assert manifest["key_inputs"] == {
         "implementation": "cpython",
         "python": "3.12.0",
         "platform": "linux-x86_64",
         "spec_hash": resolved.spec_hash(),
+        "wheel_digests": expected_wheel_digests,
     }
     assert manifest["created"] == clock.now
     assert manifest["last_used"] == clock.now
@@ -280,7 +291,7 @@ def test_atomic_failure_leaves_no_partial_entry(tmp_path: Path) -> None:
         name="second",
         version="1.0.0",
         filename="second-1.0.0-py3-none-any.whl",
-        sha256="",
+        sha256="a" * 64,
         size=0,
     )
     cache2 = EnvironmentCache(_config(other_root, wheelhouse=str(wheelhouse)), time_fn=FakeClock())
@@ -1061,3 +1072,74 @@ def test_build_cleanup_on_keyboard_interrupt(tmp_path: Path) -> None:
         cache.interpreter_for(_resolved(wheel))
     assert list((Path(cache.cache_root) / "envs").iterdir()) == []
     assert list((Path(cache.cache_root) / "tmp").iterdir()) == []
+
+
+def test_fetch_requires_valid_sha256_digest(tmp_path: Path) -> None:
+    wheelhouse = tmp_path / "wheels"
+    wheel = _make_wheel(wheelhouse)
+    cases = [
+        ("", "no_digest"),
+        ("A" * 64, "bad_digest"),
+        (wheel.sha256[:-1], "bad_digest"),
+        (f"sha256:{wheel.sha256}", "bad_digest"),
+        ("g" * 64, "bad_digest"),
+    ]
+    for index, (digest, reason) in enumerate(cases):
+        variant = ResolvedWheel(
+            name=wheel.name,
+            version=wheel.version,
+            filename=wheel.filename,
+            sha256=digest,
+            size=wheel.size,
+        )
+        cache = EnvironmentCache(
+            _config(tmp_path / f"cache{index}", wheelhouse=str(wheelhouse)),
+            time_fn=FakeClock(),
+        )
+        with pytest.raises(DependencyError) as excinfo:
+            cache.interpreter_for(_resolved(variant))
+        assert excinfo.value.reason == reason
+        assert list((Path(cache.cache_root) / "envs").iterdir()) == []
+
+
+def test_cache_key_inputs_include_wheel_digests() -> None:
+    wheel_a = ResolvedWheel(
+        name="pkg",
+        version="1.0",
+        filename="pkg-1.0-py3-none-any.whl",
+        sha256="a" * 64,
+    )
+    wheel_b = ResolvedWheel(
+        name="pkg",
+        version="1.0",
+        filename="pkg-1.0-py3-none-any.whl",
+        sha256="b" * 64,
+    )
+    inputs_a = _key_inputs(_resolved(wheel_a))
+    inputs_b = _key_inputs(_resolved(wheel_b))
+    assert inputs_a["wheel_digests"] != inputs_b["wheel_digests"]
+    assert _cache_key(inputs_a) != _cache_key(inputs_b)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX owner/mode checks")
+def test_wheelhouse_permission_refusal(tmp_path: Path) -> None:
+    cache_root = tmp_path / "cache"
+    for index, mode in enumerate((0o777, 0o775)):
+        wheelhouse = tmp_path / f"wheels{index}"
+        wheelhouse.mkdir()
+        wheelhouse.chmod(mode)
+        with pytest.raises(DependencyError) as excinfo:
+            EnvironmentCache(_config(cache_root, wheelhouse=str(wheelhouse)), time_fn=FakeClock())
+        assert excinfo.value.reason == "wheelhouse-permissions"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX owner checks")
+def test_wheelhouse_owner_refusal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    wheelhouse = tmp_path / "wheels"
+    wheelhouse.mkdir()
+    wheelhouse.chmod(0o755)
+    owner = os.stat(wheelhouse).st_uid
+    monkeypatch.setattr(os, "geteuid", lambda: owner + 1)
+    with pytest.raises(DependencyError) as excinfo:
+        _validate_wheelhouse(str(wheelhouse))
+    assert excinfo.value.reason == "wheelhouse-owner"

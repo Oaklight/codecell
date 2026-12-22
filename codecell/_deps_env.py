@@ -19,7 +19,8 @@ Design
       <root>/last_sweep                # throttle timestamp for ``sweep()``
 
   ``<key>`` is the SHA-256 of the JSON-encoded key inputs: implementation,
-  Python version, platform tag and ``ResolvedSet.spec_hash()``.
+  Python version, platform tag, ``ResolvedSet.spec_hash()`` and
+  ``wheel_digests`` (a digest over the sorted wheel digests).
 
 * ``manifest.json`` (``ENTRY_MANIFEST_NAME``) is written last in the entry
   directory and then the ``building`` marker is removed atomically (publish).
@@ -87,7 +88,9 @@ Design
   the networked source is wired in the integration step.
 
 * Installs never touch the host interpreter and never run package code:
-  wheels are downloaded/copied first, their SHA-256 is verified, and pip runs
+  wheels are downloaded/copied first, every wheel must declare a valid
+  64-character lowercase hex ``sha256`` (empty raises ``no_digest``, malformed
+  raises ``bad_digest``), the fetched file's SHA-256 is verified, and pip runs
   inside the venv with ``--isolated --no-index --no-deps --only-binary=:all:``
   and a timeout from ``Budgets.install_timeout``.  If pip is absent the wheels
   are unpacked into the venv's site-packages with strict checks: member names
@@ -219,6 +222,7 @@ class _WheelhouseSource:
                 package=wheel.name,
                 reason="no-wheel-source",
             )
+        _validate_wheelhouse(self._wheelhouse)
         filename = os.path.basename(wheel.filename)
         if filename != wheel.filename or filename in ("", ".", ".."):
             raise DependencyError(
@@ -398,13 +402,74 @@ def _interpreter_relpath() -> str:
     return "venv/bin/python"
 
 
+def _wheel_digests(resolved: ResolvedSet) -> str:
+    digest = hashlib.sha256()
+    for wheel in sorted(resolved.wheels, key=lambda w: (w.name, w.version, w.filename)):
+        value = wheel.sha256 if isinstance(wheel.sha256, str) else ""
+        digest.update(f"{wheel.name}=={wheel.version}|{wheel.filename}|{value}\n".encode())
+    return digest.hexdigest()
+
+
 def _key_inputs(resolved: ResolvedSet) -> dict[str, str]:
     return {
         "implementation": resolved.implementation,
         "python": resolved.python,
         "platform": resolved.platform,
         "spec_hash": resolved.spec_hash(),
+        "wheel_digests": _wheel_digests(resolved),
     }
+
+
+def _validate_wheel_digest(wheel: ResolvedWheel) -> str:
+    digest = wheel.sha256
+    if digest is None or digest == "":
+        raise DependencyError(
+            f"wheel {wheel.filename} has no sha256 digest",
+            package=wheel.name,
+            reason="no_digest",
+        )
+    if (
+        not isinstance(digest, str)
+        or len(digest) != 64
+        or any(ch not in "0123456789abcdef" for ch in digest)
+    ):
+        raise DependencyError(
+            f"wheel {wheel.filename} has a malformed sha256 digest {digest!r}",
+            package=wheel.name,
+            reason="bad_digest",
+        )
+    return digest
+
+
+def _validate_wheelhouse(path: str) -> None:
+    if not path or not os.path.lexists(path):
+        return
+    if os.path.islink(path):
+        raise DependencyError(
+            f"wheelhouse must not be a symlink: {path}", reason="wheelhouse-invalid"
+        )
+    try:
+        info = os.stat(path)
+    except OSError as exc:
+        raise DependencyError(
+            f"cannot stat wheelhouse {path}: {exc}", reason="wheelhouse-invalid"
+        ) from exc
+    if not stat.S_ISDIR(info.st_mode):
+        raise DependencyError(
+            f"wheelhouse is not a directory: {path}", reason="wheelhouse-invalid"
+        )
+    if os.name == "posix":
+        euid = os.geteuid()
+        if info.st_uid != euid:
+            raise DependencyError(
+                f"wheelhouse {path} is owned by uid {info.st_uid}, not {euid}",
+                reason="wheelhouse-owner",
+            )
+        if info.st_mode & 0o022:
+            raise DependencyError(
+                f"wheelhouse {path} is group- or world-writable",
+                reason="wheelhouse-permissions",
+            )
 
 
 def _cache_key(inputs: Mapping[str, str]) -> str:
@@ -1034,6 +1099,8 @@ class EnvironmentCache:
         root = config.cache_dir if config.cache_dir else default_cache_root()
         self._root = os.path.abspath(os.path.expanduser(root))
         _prepare_root(self._root)
+        if config.wheelhouse is not None:
+            _validate_wheelhouse(config.wheelhouse)
         self._wheel_source: WheelSource = wheel_source or _WheelhouseSource(
             config.wheelhouse, offline=config.offline
         )
@@ -1153,6 +1220,7 @@ class EnvironmentCache:
         paths: list[str] = []
         total_download = 0
         for wheel in resolved.wheels:
+            expected = _validate_wheel_digest(wheel)
             try:
                 fetched = self._wheel_source.fetch(wheel, wheels_dir)
             except DependencyError:
@@ -1185,17 +1253,13 @@ class EnvironmentCache:
                     package=wheel.name,
                     reason="download-size",
                 )
-            if wheel.sha256:
-                expected = wheel.sha256.lower()
-                if expected.startswith("sha256:"):
-                    expected = expected[len("sha256:") :]
-                actual = _sha256_file(fetched)
-                if actual != expected:
-                    raise DependencyError(
-                        f"sha256 mismatch for {wheel.filename}: expected {expected}, got {actual}",
-                        package=wheel.name,
-                        reason="wheel-hash-mismatch",
-                    )
+            actual = _sha256_file(fetched)
+            if actual != expected:
+                raise DependencyError(
+                    f"sha256 mismatch for {wheel.filename}: expected {expected}, got {actual}",
+                    package=wheel.name,
+                    reason="wheel-hash-mismatch",
+                )
             paths.append(fetched)
         return paths
 

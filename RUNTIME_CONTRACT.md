@@ -452,16 +452,25 @@ interpreter or its site-packages.
 
 ### Cache layout and permissions
 
-- Key: SHA-256 of implementation, Python version, platform tag and
-  `ResolvedSet.spec_hash()`.
+- Key: SHA-256 of the JSON-encoded key inputs: implementation, Python
+  version, platform tag, `ResolvedSet.spec_hash()` and `wheel_digests` (a
+  SHA-256 over the sorted wheel name/version/filename/sha256 lines).
 - Layout: `<root>/envs/<key>/venv/`, `<root>/envs/<key>/manifest.json`,
+  `<root>/envs/<key>/building` (build marker until publish),
   `<root>/envs/<key>/inuse/<pid>-<token>` (transient lease markers),
-  `<root>/locks/<key>.lock`, `<root>/tmp/build-*/`, `<root>/last_sweep`.
+  `<root>/locks/<key>.lock`, `<root>/tmp/build-*/` (temporary wheel download
+  area), `<root>/last_sweep`.
 - On POSIX the root must be a real directory (not a symlink), owned by the
   effective uid, and not group- or world-writable (`st_mode & 0o022 == 0`).
   New cache directories are created mode `0700`. A root failing these checks
   is refused with `DependencyError` (`cache-root-owner` /
   `cache-root-permissions` / `cache-root-invalid`).
+- A configured `wheelhouse` that exists is refused the same way on POSIX: it
+  must not be a symlink or non-directory (`wheelhouse-invalid`), must be owned
+  by the effective uid (`wheelhouse-owner`) and must not be group- or
+  world-writable (`wheelhouse-permissions`). A missing wheelhouse is not
+  refused at construction; fetching from it fails with `wheel-missing` (or
+  `OfflineMiss` offline).
 - On Windows the POSIX owner/mode checks do not apply (owner/mode bits are
   not meaningful there); the root must still be a real directory. Directory
   ACLs are left to the deployment.
@@ -474,7 +483,8 @@ the venv is built directly at its final path `envs/<key>/venv` under the
 per-key lock; entry-point script shebangs and `activate` scripts therefore
 contain the final interpreter path. Wheel-provided scripts work because paths
 are final; `python -m` is always safe. Version 1 fields: `version` (`1`), `key`,
-`key_inputs` (`implementation`, `python`, `platform`, `spec_hash`), `created`,
+`key_inputs` (`implementation`, `python`, `platform`, `spec_hash`,
+`wheel_digests`), `created`,
 `last_used`, `interpreter` (relative path), `wheels` (name, version, filename,
 sha256), and `files`. `files` lists every file below the entry except
 `manifest.json` and the root `building` marker, sorted by POSIX-style relative
@@ -492,7 +502,11 @@ for `verify_cache_entry`.
 3. Wheels are fetched through the injectable `WheelSource` protocol
    (`fetch(wheel, dest_dir) -> local path`). The default source only copies
    from `config.wheelhouse`; the networked source belongs to the integration
-   step. Each fetched wheel's SHA-256 is verified when provided.
+   step. Every fetched wheel must carry a valid 64-character lowercase hex
+   `sha256`: an empty digest raises `DependencyError` (`reason="no_digest"`),
+   any malformed value raises `DependencyError` (`reason="bad_digest"`), and
+   the fetched file's SHA-256 must match (`reason="wheel-hash-mismatch"`).
+   Digests are part of the key inputs (`wheel_digests`).
 4. Budgets are enforced: package count, download bytes, unpacked wheel bytes
    (pre-checked from zip metadata and enforced while extracting), and
    `Budgets.install_timeout` on every subprocess (`BudgetExceeded`). The unzip
