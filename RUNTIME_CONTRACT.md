@@ -1351,3 +1351,162 @@ isolation belongs to the 0.4 container/namespace backend.
   different interpreter for resolution is not supported.
 - The development environment is Linux. Windows and macOS behaviour is
   exercised only by CI, not verified locally.
+
+
+## 15. Admission control and concurrency limits (#54)
+
+Status: implemented in `codecell._admission` and wired into both
+`SubprocessRuntime` and `IpcSubprocessRuntime`; tests are CI-only and were not
+run locally. Admission control is **advisory**: it bounds how many executions
+and dependency provisioning runs this process starts at once and reserves
+weighted capacity from a cheap payload estimate. It does not replace OS
+resource limits; hard per-process limits remain #30 (rlimits
+`RLIMIT_CPU`/`RLIMIT_AS`/`RLIMIT_NOFILE` and the 0.4 container backend).
+
+### 15.1 Sealed configuration
+
+`configure_admission(**overrides) -> AdmissionConfig` calls
+`_admission._load_config(**overrides)` once and seals the frozen
+`AdmissionConfig` for the life of the process; a second call raises
+`ConfigurationSealedError` (the same class as `configure_dependencies`).
+`get_admission_config() -> AdmissionConfig` returns it; if
+`configure_admission` was never called, the first admission operation loads
+and seals one environment snapshot with the built-in defaults. Later
+environment changes have no effect. Explicit keyword arguments win over the
+environment; an explicit `None` means the built-in default for that field; an
+empty or whitespace-only environment value is unset. Unknown keys, wrong
+types (including booleans for numbers), non-finite values, and out-of-range
+values raise `ValueError`. Both functions and both types are exported from
+`codecell`.
+
+| Field | Environment variable | Default |
+|---|---|---|
+| `max_concurrent` | `CODECELL_MAX_CONCURRENT` | `4` (integer >= 1) |
+| `max_queued` | `CODECELL_MAX_QUEUED` | `0` (integer >= 0) |
+| `wait_timeout` | `CODECELL_ADMISSION_WAIT_TIMEOUT` | `0.0` seconds (>= 0, <= 86400) |
+| `capacity_units` | `CODECELL_ADMISSION_CAPACITY_UNITS` | `64.0` (> 0) |
+| `base_units` | `CODECELL_ADMISSION_BASE_UNITS` | `1.0` |
+| `code_units_per_kib` | `CODECELL_ADMISSION_CODE_UNITS_PER_KIB` | `0.01` |
+| `stdin_units_per_kib` | `CODECELL_ADMISSION_STDIN_UNITS_PER_KIB` | `0.02` |
+| `dependency_units_per_package` | `CODECELL_ADMISSION_DEP_UNITS_PER_PACKAGE` | `0.5` |
+| `timeout_units_per_second` | `CODECELL_ADMISSION_TIMEOUT_UNITS_PER_SECOND` | `0.005` |
+| `cpu_units_per_second` | `CODECELL_ADMISSION_CPU_UNITS_PER_SECOND` | `1.0` |
+| `wall_units_per_second` | `CODECELL_ADMISSION_WALL_UNITS_PER_SECOND` | `0.05` |
+| `rss_units_per_mib` | `CODECELL_ADMISSION_RSS_UNITS_PER_MIB` | `0.25` |
+| `ewma_alpha` | `CODECELL_ADMISSION_EWMA_ALPHA` | `0.25` (`(0, 1]`) |
+| `max_provision` | `CODECELL_ADMISSION_MAX_PROVISION` | `1` (integer >= 1) |
+
+### 15.2 Payload estimate, gate, and rejection
+
+Each `execute()` computes a deterministic payload estimate before spawning or
+provisioning:
+
+`payload = base_units + ceil(code_utf8_bytes / 1024) * code_units_per_kib +
+ceil(stdin_bytes / 1024) * stdin_units_per_kib + parsed_requirement_count *
+dependency_units_per_package + max(0, timeout) * timeout_units_per_second`
+
+`timeout=None` contributes no timeout term. The dependency term uses the
+parsed manifest's requirement count (not resolved wheel sizes) so admission
+never needs the resolver or the network. The workload class is `"plain"` when
+no requirements are present and `"dependencies"` otherwise. The gate reserves
+`payload * ewma_factor[class]` against `capacity_units` and consumes one of
+`max_concurrent` execution slots. One process-wide thread-safe gate applies
+to both runtimes; an IPC execution's supervisor and executor count as one
+execution.
+
+Admission runs after code, argument, and manifest validation and after
+`_prepare_context` validation, but before workspace creation, lease
+acquisition, dependency provisioning, or subprocess spawn. When a slot or
+capacity is unavailable:
+
+- if `wait_timeout == 0` or `max_queued == 0`, it refuses immediately
+  (`reason="concurrency"` when execution slots are full, `reason="capacity"`
+  when weighted capacity is full);
+- otherwise callers queue up to `max_queued` waiters; excess waiters get
+  `reason="queue_full"`;
+- a queued caller that does not obtain both a slot and capacity within
+  `wait_timeout` seconds gets `reason="timeout"`;
+- an estimate that alone exceeds `capacity_units` gets `reason="budget"`
+  without queueing.
+
+Refusal raises `AdmissionRejected` (`RuntimeError`, exported from `codecell`)
+with `.reason` and `.estimated_units`. No process is spawned, no lease is
+taken, and no cache entry is written. Waiting is best-effort and not FIFO.
+
+### 15.3 Dependency provisioning cap
+
+`max_provision` bounds concurrent dependency provisioning runs (resolve,
+venv creation, pip install, and lease acquisition) across the process,
+independently of execution slots. The permit is acquired before
+`lease_dependency_environment` and released as soon as the lease returns (or
+on failure), so it is not held while user code runs. A refusal raises
+`AdmissionRejected(reason="provisioning")` and leaks no lease marker or cache
+entry; the execution reservation is still released by the outer `finally`.
+A provisioning waiter is bounded by `wait_timeout`.
+
+### 15.4 Measurement, EWMA feedback, and refund
+
+On successful or failed exit the reservation is released in a `finally`
+block (normal return, exception, timeout, cancellation, and
+`KeyboardInterrupt`). Best-effort measurement records wall time, child CPU
+time, and peak child RSS:
+
+- wall time is `time.monotonic()` from admission to release;
+- default Linux measurement takes a `resource.getrusage(RUSAGE_CHILDREN)`
+  delta for CPU seconds and peak-RSS growth. `RUSAGE_CHILDREN` is process-wide
+  and includes both runtimes' children, so with overlapping executions the
+  delta is attributed approximately to the finishing execution; the default
+  check is not a per-child counter. If `resource` is unavailable or fails,
+  measurement falls back to wall time only. Failures in measurement or in the
+  injected hook never change the result of `execute()`;
+- current peak RSS from `/proc/<pid>/status` is not sampled after the child is
+  reaped; the `RUSAGE_CHILDREN` growth is the documented lower-bound
+  approximation.
+
+Measured cost in weighted units is `base_units + wall_seconds *
+wall_units_per_second + cpu_seconds * cpu_units_per_second + (max_rss_bytes /
+1MiB) * rss_units_per_mib`. The observed ratio `actual / payload` (clamped to
+`[0.05, 50]`) updates the class's EWMA factor with `ewma_alpha`; future
+reservations for that class use the updated factor, so repeated heavy runs
+reserve more and repeated light runs reserve less. The difference
+`max(0, reserved_units - actual_units)` is accounted as refunded: the full
+reserved capacity is returned to the gate on release and the measured actual
+feeds the EWMA. Tests inject deterministic measurements via the internal
+`_set_measurement_hook_for_tests` seam and a fake clock via
+`_set_clock_for_tests`.
+
+### 15.5 Lease/cache interaction, lock ordering, and nested execute
+
+The admission gate lock is only held while checking/updating in-memory
+counters; it is never held across process spawn, lease, read/write, or
+network work. The ordering is execution reservation (gate, released) ->
+provisioning permit (separate condition, held only around provisioning) ->
+cache/lease and filesystem locks. Lease release runs before the outer
+admission release; neither path acquires the other while holding a lock, so
+cache sweeps, lease heartbeats, and admission waiters cannot deadlock with
+each other. A rejected or cancelled call releases its execution reservation
+even when provisioning fails after admission.
+
+A nested `execute()` from an IPC tool callback is a new execution: it needs
+another execution slot and capacity, and may reject or wait if the process is
+at `max_concurrent`. With `max_concurrent=1` an IPC tool callback that calls
+`execute()` cannot obtain a slot while the outer call holds it; it is refused
+immediately (or after `wait_timeout`), not deadlocked, because the outer
+execution waits for the tool callback while holding its slot. Configure
+enough slots (or avoid nested `execute()`) for tool callbacks that execute
+code themselves.
+
+### 15.6 Honest limits
+
+- Admission is advisory and process-local. It limits codecell's own
+  concurrency and records estimated usage; memory, CPU, disk, process count,
+  and wall time remain unbounded unless `timeout` or OS limits apply. Hard
+  per-process bounds belong to rlimits (#30) and the 0.4 container backend.
+- Estimates are deterministic and cheap, not accurate predictors. A run can
+  exceed its reservation; capacity is not a memory quota and an attacker in
+  the same process can monkeypatch the gate or config. The sealed
+  configuration is an API contract, not an OS enforcement boundary.
+- Measurement is best effort and approximate under concurrency (process-wide
+  `RUSAGE_CHILDREN` delta); Windows/macOS behavior is exercised by CI only.
+- `max_provision` bounds provisioning concurrency inside one process only;
+  multiple processes or hosts need external coordination.

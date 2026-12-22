@@ -204,6 +204,60 @@ result = runtime.execute(
   `describe_for_tool_description` validates `max_chars` before any resolution
   work.
 
+## Admission control and concurrency limits
+
+`execute()` is bounded by a process-wide, deployment-time admission gate. The
+gate limits concurrent executions and dependency provisioning runs and reserves
+weighted capacity from a cheap payload estimate before any process, lease, or
+cache entry is created.
+
+```python
+from codecell import AdmissionRejected, configure_admission
+
+configure_admission(max_concurrent=2, max_queued=4, wait_timeout=2.0)
+```
+
+- `configure_admission(**overrides)` seals a frozen `AdmissionConfig` once per
+  process; a second call raises `ConfigurationSealedError` (a `DependencyError`
+  and `RuntimeError`). `get_admission_config()` returns it. If neither is
+  called, the first execution loads defaults from one environment snapshot
+  once; later environment changes are ignored.
+- Defaults: `max_concurrent=4`, `max_queued=0` (refuse when full, no queue),
+  `wait_timeout=0.0` s, `capacity_units=64.0`, `max_provision=1`,
+  `base_units=1.0`, code `0.01` units/KiB, stdin `0.02` units/KiB, parsed
+  dependencies `0.5` units/package, timeout `0.005` units/s; measured wall
+  `0.05` units/s, CPU `1.0` units/s, peak RSS `0.25` units/MiB;
+  `ewma_alpha=0.25`.
+- Environment variables (read once; explicit arguments win):
+  `CODECELL_MAX_CONCURRENT`, `CODECELL_MAX_QUEUED`,
+  `CODECELL_ADMISSION_WAIT_TIMEOUT`, `CODECELL_ADMISSION_CAPACITY_UNITS`,
+  `CODECELL_ADMISSION_MAX_PROVISION`, `CODECELL_ADMISSION_BASE_UNITS`,
+  `CODECELL_ADMISSION_CODE_UNITS_PER_KIB`,
+  `CODECELL_ADMISSION_STDIN_UNITS_PER_KIB`,
+  `CODECELL_ADMISSION_DEP_UNITS_PER_PACKAGE`,
+  `CODECELL_ADMISSION_TIMEOUT_UNITS_PER_SECOND`,
+  `CODECELL_ADMISSION_CPU_UNITS_PER_SECOND`,
+  `CODECELL_ADMISSION_WALL_UNITS_PER_SECOND`,
+  `CODECELL_ADMISSION_RSS_UNITS_PER_MIB`,
+  `CODECELL_ADMISSION_EWMA_ALPHA`.
+- Refusal raises `AdmissionRejected` (a `RuntimeError`) with `.reason`
+  (`"budget"`, `"concurrency"`, `"capacity"`, `"queue_full"`, `"timeout"`, or
+  `"provisioning"`) and `.estimated_units`. A rejected call spawns no process,
+  takes no lease, and writes no cache entry. The gate applies to both
+  `SubprocessRuntime` and `IpcSubprocessRuntime` (supervisor plus executor
+  count as one execution) and separately caps dependency provisioning with
+  `max_provision`.
+- After each run, wall time, child CPU time, and peak RSS (best effort via
+  `resource.getrusage(RUSAGE_CHILDREN)`; approximate when executions overlap,
+  fallback to wall time elsewhere) update a per-workload EWMA (`plain` vs
+  `dependencies`) so future reservations adapt, and unused capacity is
+  refunded. Measurement failures never fail `execute()`.
+- Admission is advisory, not a resource limit: memory, CPU, disk, and process
+  count remain bounded only by the OS and rlimits (#30); `timeout` is the kill
+  bound. A nested `execute()` from an IPC tool callback is a new admission
+  request that needs another slot and can be refused. Details are in
+  `RUNTIME_CONTRACT.md` section 15 and `THREAT_MODEL.md` section 13.
+
 ## API
 
 ### `SubprocessRuntime(validator)`
