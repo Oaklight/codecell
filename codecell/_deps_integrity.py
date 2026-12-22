@@ -454,9 +454,18 @@ def load_config(**overrides: object) -> DepsConfig:
             raise ValueError("unknown budget field(s): " + ", ".join(sorted(unknown_budget)))
     else:
         raise ValueError("budgets must be a Budgets instance or a mapping")
+    if "budgets" in overrides and given is None and not given_fields:
+        none_names = set(_BUDGET_FIELD_NAMES)
+    elif isinstance(given, Mapping):
+        none_names = {str(k) for k, v in given.items() if v is None}
+    else:
+        none_names = {n for n in _BUDGET_FIELD_NAMES if n in overrides and overrides[n] is None}
     budget_defaults = Budgets()
     budget_values: dict[str, Any] = {}
     for name in _BUDGET_FIELD_NAMES:
+        if name in none_names:
+            budget_values[name] = getattr(budget_defaults, name)
+            continue
         if name in budget_source:
             budget_values[name] = budget_source[name]
             continue
