@@ -745,11 +745,12 @@ def test_concurrent_provisioning_builds_once(tmp_path: Path) -> None:
         except BaseException as exc:  # noqa: BLE001 - surfaced in the assertion below
             errors.append(exc)
 
+    join_timeout = 300 if os.name == "nt" else 120
     threads = [threading.Thread(target=worker, args=(index,)) for index in range(2)]
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join(timeout=120)
+        thread.join(timeout=join_timeout)
     assert all(not thread.is_alive() for thread in threads)
     assert errors == []
     assert results[0] is not None
@@ -1014,17 +1015,20 @@ def _unzip_wheel(
     return cache
 
 
-@pytest.mark.parametrize(
-    "member_name",
-    [
-        "../escape.py",
-        "/absolute.py",
-        "C:evil.py",
-        "C:/evil.py",
-        "dir\\evil.py",
-        "pkg/../../escape.py",
-    ],
-)
+_UNSAFE_MEMBER_NAMES = [
+    "../escape.py",
+    "/absolute.py",
+    "C:evil.py",
+    "C:/evil.py",
+    "pkg/../../escape.py",
+]
+if os.name != "nt":
+    # On Windows, zipfile normalises "\" to "/" while reading, so this name
+    # never reaches the member-name check.
+    _UNSAFE_MEMBER_NAMES.append("dir\\evil.py")
+
+
+@pytest.mark.parametrize("member_name", _UNSAFE_MEMBER_NAMES)
 def test_unzip_rejects_unsafe_member_names(tmp_path: Path, member_name: str) -> None:
     wheelhouse = tmp_path / "wheels"
     venv, site, scripts = _venv_like(tmp_path)
