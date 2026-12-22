@@ -1534,6 +1534,7 @@ class _InterpreterInfo:
     macos_version: tuple[int, int] | None = None
     pypy_abi: str = ""
     free_threaded: bool = False
+    platform_tag: str = ""
 
 
 def _split_major_minor(text: str) -> tuple[int, int] | None:
@@ -1622,6 +1623,7 @@ def _current_interpreter_info() -> _InterpreterInfo:
         macos_version=_detect_macos() if system == "Darwin" else None,
         pypy_abi=_detect_pypy_abi() if sys.implementation.name == "pypy" else "",
         free_threaded=_detect_free_threaded() if sys.implementation.name == "cpython" else False,
+        platform_tag=sysconfig.get_platform().replace("-", "_").lower(),
     )
 
 
@@ -2022,7 +2024,7 @@ def _parse_simple_json(
     _check_deadline(deadline, package=package)
     try:
         data = json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, OverflowError) as exc:
         raise ResolutionError(
             f"malformed index JSON for {package}",
             package=package,
@@ -2262,7 +2264,7 @@ class HttpIndex:
             TimeoutError,
             OSError,
             ValueError,
-            http.client.InvalidURL,
+            http.client.HTTPException,
         ) as exc:
             if _deadline_passed(deadline):
                 deadline_exceeded_on_error = True
@@ -3104,13 +3106,14 @@ class _Resolver:
                 filename=selection.filename,
                 sha256=selection.sha256,
                 size=selection.size,
+                url=selection.file.url,
             )
             for selection in sorted(selections.values(), key=lambda item: item.name)
         )
         return ResolvedSet(
             python=self._info.python_full_version,
             implementation=self._info.implementation,
-            platform=platform_tags[0] if platform_tags else "any",
+            platform=(self._info.platform_tag or (platform_tags[0] if platform_tags else "any")),
             requirements=tuple(requirements),
             wheels=wheels,
         )

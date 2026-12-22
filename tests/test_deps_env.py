@@ -689,14 +689,14 @@ def test_permission_refusal_world_writable_root(tmp_path: Path) -> None:
     root.chmod(0o777)
     with pytest.raises(DependencyError) as excinfo:
         EnvironmentCache(_config(root), time_fn=FakeClock())
-    assert excinfo.value.reason == "cache-root-permissions"
+    assert excinfo.value.reason == "permissions"
 
     group = tmp_path / "group"
     group.mkdir()
     group.chmod(0o775)
     with pytest.raises(DependencyError) as excinfo2:
         EnvironmentCache(_config(group), time_fn=FakeClock())
-    assert excinfo2.value.reason == "cache-root-permissions"
+    assert excinfo2.value.reason == "permissions"
 
 
 def test_concurrent_provisioning_builds_once(tmp_path: Path) -> None:
@@ -2067,3 +2067,123 @@ def test_unzip_duplicate_console_script_name_refused(tmp_path: Path) -> None:
             venv=venv,
         )
     assert excinfo.value.reason == "unsafe-wheel"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symlink semantics")
+def test_symlinked_manifests_dir_is_refused_at_cache_construction(tmp_path: Path) -> None:
+    root = tmp_path / "cache"
+    root.mkdir(mode=0o700)
+    target = tmp_path / "outside"
+    target.mkdir()
+    (root / "manifests").symlink_to(target, target_is_directory=True)
+    with pytest.raises(IntegrityError) as excinfo:
+        EnvironmentCache(_config(root), time_fn=FakeClock())
+    assert excinfo.value.reason == "symlink"
+    assert list(target.iterdir()) == []
+    assert not (root / "envs").exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mode semantics")
+def test_cache_construction_creates_and_validates_layout_dirs(tmp_path: Path) -> None:
+    root = tmp_path / "cache"
+    cache = EnvironmentCache(_config(root), time_fn=FakeClock())
+    for name in ("envs", "tmp", "locks", "manifests"):
+        directory = Path(cache.cache_root) / name
+        assert directory.is_dir()
+        assert directory.stat().st_mode & 0o777 == 0o700
+
+
+def test_lease_attach_failure_removes_marker_and_empty_inuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = EnvironmentCache(_config(tmp_path / "cache"), time_fn=FakeClock())
+    entry = tmp_path / "entry"
+    entry.mkdir()
+    lease = deps_env.Lease(cache, str(entry), str(entry / "python"))
+
+    def failing_write(fd: int, data: bytes) -> int:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(deps_env.os, "write", failing_write)
+    with pytest.raises(OSError):
+        lease._attach()
+    assert not (entry / "inuse").exists()
+    assert list(entry.glob("inuse/*")) == []
+    assert lease._thread is None
+    assert lease._attached is False
+
+
+def test_lease_for_releases_when_ensure_entry_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = EnvironmentCache(_config(tmp_path / "cache"), time_fn=FakeClock())
+    resolved = _resolved()
+    captured: dict[str, object] = {}
+
+    def failing_ensure(self: EnvironmentCache, target: ResolvedSet, *, lease=None) -> str:
+        assert lease is not None
+        captured["lease"] = lease
+        os.makedirs(lease.entry_dir, mode=0o700, exist_ok=True)
+        lease._attach()
+        raise DependencyError("boom", reason="test-failure")
+
+    monkeypatch.setattr(EnvironmentCache, "_ensure_entry", failing_ensure)
+    with pytest.raises(DependencyError) as excinfo:
+        cache.lease_for(resolved)
+    assert excinfo.value.reason == "test-failure"
+    lease = captured["lease"]
+    assert isinstance(lease, deps_env.Lease)
+    assert lease._released is True
+    assert not Path(lease.entry_dir, "inuse").exists()
+    assert list(Path(lease.entry_dir).glob("inuse/*")) == []
+
+
+def test_sweep_removes_malformed_manifest_index_without_raising(tmp_path: Path) -> None:
+    clock = FakeClock()
+    cache = EnvironmentCache(
+        _config(tmp_path / "cache", entry_idle_ttl=10.0, cache_ttl=20.0), time_fn=clock
+    )
+    manifests = Path(cache.cache_root) / "manifests"
+    expired = manifests / "expired.json"
+    expired.write_text(
+        json.dumps({"created": clock.now - 100.0, "last_used": clock.now - 100.0}),
+        encoding="utf-8",
+    )
+    malformed = manifests / "malformed.json"
+    malformed.write_text("{not json", encoding="utf-8")
+    huge = manifests / "huge.json"
+    huge.write_text('{"created": ' + str(10**400) + ', "last_used": 1.0}', encoding="utf-8")
+    deep = manifests / "deep.json"
+    deep.write_text("[" * 2000 + "]" * 2000, encoding="utf-8")
+    removed = cache.sweep(force=True)
+    assert removed >= 4
+    for path in (expired, malformed, huge, deep):
+        assert not path.exists()
+
+
+def test_size_cap_evicts_oldest_manifest_index_files(tmp_path: Path) -> None:
+    clock = FakeClock()
+    root = tmp_path / "cache"
+    cache = EnvironmentCache(_config(root, cache_max_bytes=10_000), time_fn=clock)
+    manifests = Path(cache.cache_root) / "manifests"
+    files = []
+    for index, age in enumerate((300.0, 200.0, 100.0)):
+        path = manifests / f"entry{index}.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "created": clock.now,
+                    "last_used": clock.now,
+                    "pad": "x" * 90,
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.utime(path, (clock.now - age, clock.now - age))
+        files.append(path)
+    sizes = [path.stat().st_size for path in files]
+    limit = sum(sizes) - sizes[0]
+    cache = EnvironmentCache(_config(root, cache_max_bytes=limit), time_fn=clock)
+    assert not files[0].exists()
+    assert files[1].exists() and files[2].exists()
+    assert (Path(cache.cache_root) / "manifests").is_dir()

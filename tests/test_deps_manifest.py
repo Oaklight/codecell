@@ -2396,3 +2396,23 @@ class TestWheelMetadataAndWheelhouseSecurity:
         with pytest.raises(ResolutionError) as exc:
             index.list_files("demo")
         assert exc.value.reason == "bad_wheel"
+
+
+class TestHttpIndexHTTPExceptionMapping:
+    def test_http_index_get_maps_http_exception_to_resolution_error(self, monkeypatch):
+        import http.client
+
+        index = manifest.HttpIndex("https://index.invalid/simple")
+
+        class Opener:
+            def open(self, *args, **kwargs):
+                raise http.client.IncompleteRead(b"partial")
+
+        monkeypatch.setattr(index, "_opener", Opener())
+        with pytest.raises(ResolutionError) as excinfo:
+            index._get(
+                "https://index.invalid/simple/demo/",
+                accept="*/*",
+                max_bytes=100,
+            )
+        assert excinfo.value.reason == "index_error"

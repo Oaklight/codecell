@@ -71,13 +71,21 @@ class Requirement:
 
 @dataclass(frozen=True)
 class ResolvedWheel:
-    """A concrete wheel chosen for the current interpreter."""
+    """A concrete wheel chosen for the current interpreter.
+
+    ``url`` is the URL the resolver's index reported for the wheel.  Offline
+    wheelhouse resolution records the local file path there; networked
+    provisioning uses it with :class:`~codecell._deps_env.NetworkWheelSource`.
+    It is not part of :meth:`ResolvedSet.spec_hash` so cached wheel sets stay
+    keyed by content, not by mirror location.
+    """
 
     name: str
     version: str
     filename: str
     sha256: str = ""
     size: int = 0
+    url: str = ""
 
 
 @dataclass(frozen=True)
@@ -128,7 +136,9 @@ class DepsConfig:
     changes are ignored.
 
     Attributes:
-        cache_dir: Cache root, or ``None`` for the per-OS default.
+        cache_dir: Cache root.  ``load_config`` always resolves the per-OS
+            default from its environment snapshot and stores an absolute path
+            here; a bare ``DepsConfig()`` may still carry ``None``.
         offline: When true, no network access; only cached environments or
             ``wheelhouse`` are used.
         index_url: The single package index, or ``None`` for PyPI.

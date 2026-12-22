@@ -24,6 +24,7 @@ from codecell._deps_integrity import (
     UNVERIFIABLE,
     VERIFIED,
     check_cache_root,
+    default_cache_root,
     load_config,
     read_entry_manifest,
     secure_mkdir,
@@ -98,7 +99,7 @@ def _raw_manifest(**overrides) -> str:
 def test_load_config_defaults():
     cfg = load_config()
     assert isinstance(cfg, DepsConfig)
-    assert cfg.cache_dir is None
+    assert cfg.cache_dir == os.path.abspath(default_cache_root())
     assert cfg.offline is False
     assert cfg.index_url is None
     assert cfg.wheelhouse is None
@@ -179,8 +180,9 @@ def test_offline_env_rejects_other_values(monkeypatch, text):
 @pytest.mark.parametrize("value", ["", "   "])
 def test_empty_env_value_is_unset_for_every_variable(monkeypatch, env_name, value):
     monkeypatch.setenv(env_name, value)
+    expected = DepsConfig(cache_dir=os.path.abspath(default_cache_root()))
     assert load_config() == load_config()
-    assert load_config() == DepsConfig()
+    assert load_config() == expected
 
 
 @pytest.mark.parametrize(
@@ -256,7 +258,7 @@ def test_explicit_none_means_default_and_skips_env(monkeypatch):
     monkeypatch.setenv("CODECELL_CACHE_DIR", "/from/env")
     monkeypatch.setenv("CODECELL_MAX_PACKAGES", "3")
     cfg = load_config(offline=None, entry_idle_ttl=None, cache_dir=None, max_packages=None)
-    assert cfg == DepsConfig()
+    assert cfg == DepsConfig(cache_dir=os.path.abspath(default_cache_root()))
 
 
 def test_unknown_override_and_budget_keys_rejected():
@@ -419,8 +421,30 @@ def test_offline_with_env_index_url_conflicts(monkeypatch):
 def test_offline_without_cache_is_allowed():
     cfg = load_config(offline=True)
     assert cfg.offline is True
-    assert cfg.cache_dir is None
+    assert cfg.cache_dir == os.path.abspath(default_cache_root())
     assert cfg.wheelhouse is None
+
+
+def test_default_cache_dir_is_resolved_once_from_env_snapshot(monkeypatch, tmp_path):
+    home_a = tmp_path / "home-a"
+    home_b = tmp_path / "home-b"
+    xdg_a = tmp_path / "xdg-a"
+    monkeypatch.setenv("HOME", str(home_a))
+    monkeypatch.setenv("USERPROFILE", str(home_a))
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    monkeypatch.delenv("CODECELL_CACHE_DIR", raising=False)
+    cfg = load_config()
+    assert cfg.cache_dir == os.path.abspath(str(home_a / ".cache" / "codecell"))
+    monkeypatch.setenv("HOME", str(home_b))
+    monkeypatch.setenv("USERPROFILE", str(home_b))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(xdg_a))
+    monkeypatch.setenv("CODECELL_CACHE_DIR", str(tmp_path / "other"))
+    assert load_config().cache_dir == os.path.abspath(str(tmp_path / "other"))
+    monkeypatch.delenv("CODECELL_CACHE_DIR")
+    assert load_config().cache_dir == os.path.abspath(str(xdg_a / "codecell"))
+    monkeypatch.delenv("XDG_CACHE_HOME")
+    assert load_config().cache_dir == os.path.abspath(str(home_b / ".cache" / "codecell"))
+    assert cfg.cache_dir == os.path.abspath(str(home_a / ".cache" / "codecell"))
 
 
 def test_validate_config_checks_bare_construction():

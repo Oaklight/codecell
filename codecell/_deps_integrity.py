@@ -5,7 +5,10 @@ The module has four parts:
 - :func:`load_config` builds the frozen deployment :class:`DepsConfig` from
   constructor arguments and a one-time snapshot of ``CODECELL_*`` variables
   (and of ``HOME``/``USERPROFILE`` for ``~`` expansion), then always passes the
-  result through :func:`validate_config`.  Arguments win over the environment;
+  result through :func:`validate_config`.  When no cache directory is given,
+  the per-OS default is resolved from that same snapshot and stored as an
+  absolute path, so later environment changes cannot move the cache root.
+  Arguments win over the environment;
   an explicit ``None`` argument means "use the built-in default" (the
   environment is not consulted for that key); an empty environment value is
   treated as unset for every variable.  Unknown keys, invalid values, and
@@ -34,8 +37,15 @@ The module has four parts:
   :class:`IntegrityError` on a mismatch (or on ``UNVERIFIABLE`` unless
   ``allow_unverified=True``).
 
-No call site for these checks exists yet.  Wiring them into the interpreter
-launch path is a later step; until then nothing in codecell calls them.
+Shared manifest-index helpers (:data:`MANIFEST_INDEX_MAX_BYTES`,
+:func:`finite_json_number`, and :func:`read_regular_json_file`) bound and
+validate the cache-side manifest-index files used by ``_deps_runtime`` and
+``_deps_env``.
+
+``_deps_runtime`` calls :func:`load_config` through
+``configure_dependencies``/``get_dependency_config`` and calls
+:func:`verify_codecell_files` before dependency provisioning; ``_deps_env``
+calls the entry-manifest functions.
 
 Canonical cache-entry manifest format
 -------------------------------------
@@ -105,13 +115,18 @@ from typing import Any, cast
 from ._deps_types import Budgets, DepsConfig, IntegrityError
 
 __all__ = [
+    "MANIFEST_INDEX_MAX_BYTES",
     "MANIFEST_NAME",
+    "MAX_SAFE_JSON_INT",
     "UNVERIFIABLE",
     "VERIFIED",
     "VerifyState",
     "check_cache_root",
+    "default_cache_root",
+    "finite_json_number",
     "load_config",
     "read_entry_manifest",
+    "read_regular_json_file",
     "secure_mkdir",
     "secure_tree_perms",
     "touch_entry_manifest",
@@ -123,6 +138,10 @@ __all__ = [
 
 MANIFEST_NAME = "manifest.json"
 MANIFEST_FORMAT = 1
+#: Shared size cap for cache-side manifest-index JSON files (4 MiB).
+MANIFEST_INDEX_MAX_BYTES = 4 * 1024 * 1024
+#: Largest integer accepted in manifest-index JSON without precision loss.
+MAX_SAFE_JSON_INT = 1 << 53
 
 _TRUE_WORDS = frozenset({"1", "true", "yes", "on"})
 _FALSE_WORDS = frozenset({"0", "false", "no", "off"})
@@ -261,6 +280,110 @@ def _home_from_env(env: Mapping[str, str]) -> str | None:
     return None
 
 
+def default_cache_root(
+    platform_name: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    """Return the per-OS default cache root.
+
+    Linux and other POSIX systems honour ``XDG_CACHE_HOME``; Windows uses
+    ``%LOCALAPPDATA%\\codecell\\Cache``; macOS uses
+    ``~/Library/Caches/codecell``.  The *platform_name* and *environ*
+    arguments exist for deterministic tests.
+    """
+    plat = sys.platform if platform_name is None else platform_name
+    env = os.environ if environ is None else environ
+    home = env.get("HOME") or env.get("USERPROFILE") or os.path.expanduser("~")
+    if plat.startswith("win"):
+        base = env.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+        return os.path.join(base, "codecell", "Cache")
+    if plat == "darwin":
+        return os.path.join(home, "Library", "Caches", "codecell")
+    xdg = env.get("XDG_CACHE_HOME")
+    base = xdg if xdg else os.path.join(home, ".cache")
+    return os.path.join(base, "codecell")
+
+
+def _default_cache_root_from_env(env: Mapping[str, str], home: str | None) -> str:
+    """Resolve the default cache root from the load_config snapshot."""
+    if home is None:
+        raise ValueError("cannot determine the default cache directory: home is unknown")
+    plat = sys.platform
+    if plat.startswith("win"):
+        base = env.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+        result = os.path.join(base, "codecell", "Cache")
+    elif plat == "darwin":
+        result = os.path.join(home, "Library", "Caches", "codecell")
+    else:
+        xdg = env.get("XDG_CACHE_HOME")
+        base = xdg if xdg else os.path.join(home, ".cache")
+        result = os.path.join(base, "codecell")
+    if not os.path.isabs(result):
+        raise ValueError(f"default cache directory is not absolute: {result!r}")
+    return os.path.normpath(result)
+
+
+def finite_json_number(value: object) -> float | None:
+    """Return *value* as a finite bounded number, or ``None`` when malformed.
+
+    Booleans, non-numbers, non-finite floats, values whose float conversion
+    overflows, and integers or floats outside ``[-2**53, 2**53]`` are refused.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, int):
+        if value < -MAX_SAFE_JSON_INT or value > MAX_SAFE_JSON_INT:
+            return None
+        return float(value)
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return None
+    if not math.isfinite(number) or abs(number) > MAX_SAFE_JSON_INT:
+        return None
+    return number
+
+
+def read_regular_json_file(
+    path: str, *, max_bytes: int = MANIFEST_INDEX_MAX_BYTES
+) -> object | None:
+    """Read one regular JSON file without following links; ``None`` on refusal.
+
+    The file is opened with ``O_NOFOLLOW`` (where available), must be a regular
+    file, and is read with a hard *max_bytes* cap.  Malformed JSON, invalid
+    UTF-8, excessive nesting (``RecursionError``), and numeric conversion
+    errors all return ``None``.  Read errors return ``None`` as well.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return None
+            chunks.append(chunk)
+    except OSError:
+        return None
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+    try:
+        return json.loads(b"".join(chunks).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, OverflowError, RecursionError):
+        return None
+
+
 def _resolve_path(value: object, name: str, home: str | None) -> str:
     """Return a normalised absolute path; only ``~`` and ``~/...`` expand."""
     if not isinstance(value, str):
@@ -395,7 +518,9 @@ def load_config(**overrides: object) -> DepsConfig:
     ``budgets``, but not together with it.
 
     ``cache_dir`` and ``wheelhouse`` must be absolute or start with ``~``
-    (only ``~`` and ``~/...`` expand).  ``offline=True`` together with
+    (only ``~`` and ``~/...`` expand).  When no cache directory is configured,
+    the per-OS default root is resolved once from the same environment snapshot
+    and stored as an absolute path.  ``offline=True`` together with
     ``index_url`` is a conflict and raises.  Offline mode with neither a cache
     directory nor a wheelhouse is allowed; a cache miss fails later.
 
@@ -479,8 +604,11 @@ def load_config(**overrides: object) -> DepsConfig:
             budget_values[name] = _parse_env_int(env_name, text)
 
     index_text = pick("index_url", lambda _n, text: text, defaults.index_url)
+    cache_dir = path_value("cache_dir")
+    if cache_dir is None:
+        cache_dir = _resolve_path(_default_cache_root_from_env(env, home), "cache_dir", None)
     config = DepsConfig(
-        cache_dir=path_value("cache_dir"),
+        cache_dir=cache_dir,
         offline=offline,
         index_url=index_text,
         wheelhouse=path_value("wheelhouse"),
@@ -1354,7 +1482,8 @@ def verify_codecell_files(
     ``unlisted_bytecode`` otherwise.  Symlinks inside the package are refused.
 
     This is detection, not prevention: an attacker who rewrites both a module
-    and ``RECORD`` defeats it.  No call site exists yet.
+    and ``RECORD`` defeats it.  ``_deps_runtime`` calls it before dependency
+    provisioning with ``allow_unverified=True`` so source installs warn.
 
     Raises:
         IntegrityError: ``missing``, ``mismatch``, ``symlink``, ``special``,

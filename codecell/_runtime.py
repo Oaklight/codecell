@@ -25,6 +25,10 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
+from ._deps_runtime import (
+    lease_dependency_environment,
+    parse_dependency_manifest,
+)
 from ._ipc_bootstrap import (
     _block_sigpipe_in_thread,
     _get_dumpable,
@@ -351,7 +355,7 @@ def _non_dumpable_parent() -> Iterator[None]:
                 )
 
 
-def _bootstrap_command() -> list[str]:
+def _bootstrap_command(executor: str | None = None) -> list[str]:
     """Run the IPC bootstrap from the parent's own package tree.
 
     ``python -m codecell._ipc_bootstrap`` resolves ``codecell`` from the
@@ -360,8 +364,15 @@ def _bootstrap_command() -> list[str]:
     package root keeps both sides on the same protocol and codec, and the
     shared launcher keeps cwd entries off ``sys.path`` for the supervisor's
     whole life (it runs no user code).
+
+    When *executor* is given it is passed to the supervisor as an optional
+    command-line argument (``--executor <path>``) that selects the
+    interpreter for the user-code executor process; the supervisor itself
+    still runs on the parent's interpreter.
     """
-    return _launcher_command("_ipc_bootstrap", forward_path=False)
+    if executor is None:
+        return _launcher_command("_ipc_bootstrap", forward_path=False)
+    return _launcher_command("_ipc_bootstrap", forward_path=False, args=("--executor", executor))
 
 
 def _pin_pidfd(pid: int) -> int | None:
@@ -856,6 +867,32 @@ class NullValidator(Validator):
         pass
 
 
+def _validate_dependency_validator(validator: Validator) -> None:
+    """Require a Python validator command shaped like ``[executable, ..., "-c"]``.
+
+    Dependency environments replace only the executable element with the
+    leased venv interpreter, preserving any interpreter flags before ``-c``.
+    Other shapes are refused with ``ValueError`` before any provisioning.
+    """
+    command = validator.interpreter
+    if (
+        not isinstance(command, (list, tuple))
+        or len(command) < 2
+        or any(not isinstance(part, str) or not part for part in command)
+        or command[-1] != "-c"
+    ):
+        raise ValueError(
+            "dependency environments require a Python validator interpreter command "
+            f"ending in '-c' (for example [python, '-c']), got {command!r}"
+        )
+
+
+def _dependency_interpreter_argv(validator: Validator, executable: str, code: str) -> list[str]:
+    """Build ``[executable, *validator_flags, code]`` preserving validator flags."""
+    _validate_dependency_validator(validator)
+    return [executable, *validator.interpreter[1:], code]
+
+
 class BaseRuntime(ABC):
     """Abstract base for code execution runtimes.
 
@@ -886,6 +923,9 @@ class BaseRuntime(ABC):
         cwd: str | os.PathLike[str] | None = None,
         workspace: str | os.PathLike[str] | None = None,
         stdin: str | bytes | None = None,
+        dependencies: str | None = None,
+        dependencies_kind: str = "requirements",
+        dependencies_extra: str | None = None,
     ) -> CodeResult:
         """Execute code and return structured output.
 
@@ -915,6 +955,20 @@ class BaseRuntime(ABC):
                 (``bytearray`` and ``memoryview`` are copied to ``bytes``);
                 ``None`` points stdin at ``os.devnull`` (immediate EOF).
                 Size is capped at :data:`MAX_INPUT_BYTES`.
+            dependencies: Optional dependency manifest text
+                (``requirements.txt`` by default, or ``pyproject.toml`` when
+                ``dependencies_kind="pyproject"``).  ``None`` or ``""`` keeps
+                the existing host-interpreter path.  A non-empty manifest is
+                parsed before spawning, resolved to wheels for the current
+                interpreter, provisioned or reused from codecell's disposable
+                venv cache, and the code runs in that environment's
+                interpreter.  Requires a Python validator; other languages
+                raise :class:`NotImplementedError`.
+            dependencies_kind: ``"requirements"`` (default) or
+                ``"pyproject"``.
+            dependencies_extra: Optional ``[project.optional-dependencies]``
+                group name for ``pyproject`` manifests; invalid with
+                ``"requirements"``.
 
         Returns:
             A :class:`CodeResult` with captured stdout, stderr, and
@@ -952,6 +1006,9 @@ class SubprocessRuntime(BaseRuntime):
         cwd: str | os.PathLike[str] | None = None,
         workspace: str | os.PathLike[str] | None = None,
         stdin: str | bytes | None = None,
+        dependencies: str | None = None,
+        dependencies_kind: str = "requirements",
+        dependencies_extra: str | None = None,
     ) -> CodeResult:
         """Execute code in a subprocess.
 
@@ -975,6 +1032,19 @@ class SubprocessRuntime(BaseRuntime):
             stdin: Data fed to stdin before EOF (``str`` as UTF-8, ``bytes``
                 verbatim); ``None`` gives immediate EOF.  Capped at
                 :data:`MAX_INPUT_BYTES`.
+            dependencies: Optional dependency manifest text.  ``None``,
+                ``""``, or a manifest that parses to no requirements (only
+                whitespace/comments) keeps the host interpreter.  Otherwise
+                the manifest is parsed before spawning, resolved and
+                provisioned into a leased disposable venv, and the code runs
+                as ``[lease.interpreter, *validator_flags, code]``, replacing
+                only the validator interpreter executable while preserving
+                flags.  The host validator still validates the code and its
+                interpreter command must be ``[executable, ..., "-c"]``.
+                Requires a Python validator.
+            dependencies_kind: ``"requirements"`` (default) or
+                ``"pyproject"``.
+            dependencies_extra: Optional pyproject extras group name.
 
         Returns:
             A :class:`CodeResult` with captured output.
@@ -984,8 +1054,13 @@ class SubprocessRuntime(BaseRuntime):
                 or not a directory, both ``cwd`` and ``workspace`` are set,
                 or ``stdin`` exceeds :data:`MAX_INPUT_BYTES`.
             SyntaxError: If the code cannot be parsed.
-            NotImplementedError: If ``namespace`` is passed; tool calls
-                require :class:`IpcSubprocessRuntime`.
+            ManifestRejected: If the dependency manifest is refused.
+            DependencyError: If resolution, provisioning, or the codecell
+                integrity check fails.
+            OfflineMiss: In offline mode when no cached environment (or
+                configured wheelhouse) provides the manifest's wheels.
+            NotImplementedError: If ``namespace`` is passed or
+                ``dependencies`` is used with a non-Python validator.
         """
         self._validator.validate(code)
 
@@ -995,111 +1070,146 @@ class SubprocessRuntime(BaseRuntime):
                 "IpcSubprocessRuntime for namespace injection."
             )
 
+        if dependencies is not None and not isinstance(dependencies, str):
+            raise TypeError("dependencies must be a str or None")
+        requirements = None
+        if dependencies is not None and dependencies != "":
+            if self.lang != "python":
+                raise NotImplementedError(
+                    f"dependency environments require a Python validator, not {self.lang!r}"
+                )
+            requirements = parse_dependency_manifest(
+                dependencies, kind=dependencies_kind, extra=dependencies_extra
+            )
+            if not requirements:
+                requirements = None
+        if requirements is not None:
+            _validate_dependency_validator(self._validator)
+
         resolved_env, child_cwd, stdin_bytes = _prepare_context(env, cwd, workspace, stdin)
 
-        argv = [*self._validator.interpreter, code]
-        spawned = _posix_spawn_session(
-            argv, env=resolved_env, cwd=child_cwd, stdin_data=stdin_bytes
-        )
-        popen: subprocess.Popen[Any] | None = None
-        if spawned is not None:
-            proc: Any = spawned
-        else:
-            popen = subprocess.Popen(
-                argv,
-                stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=resolved_env,
-                cwd=child_cwd,
-                **_spawn_kwargs(),
+        lease = None
+        if requirements is not None:
+            assert dependencies is not None
+            lease = lease_dependency_environment(
+                dependencies,
+                kind=dependencies_kind,
+                extra=dependencies_extra,
+                requirements=requirements,
             )
-            proc = popen
 
-        # The child exists from here on: any failure below must still kill
-        # its group and close every descriptor, so all setup is inside the try.
-        stdout_fd: int | None = None
-        stderr_fd: int | None = None
-        stdin_fd: int | None = None
-        out: _PipeDrain | None = None
-        err: _PipeDrain | None = None
-        writer: _StdinWriter | None = None
-        pidfd: int | None = None
-        timed_out = False
         try:
+            argv = (
+                _dependency_interpreter_argv(self._validator, lease.interpreter, code)
+                if lease is not None
+                else [*self._validator.interpreter, code]
+            )
+            spawned = _posix_spawn_session(
+                argv, env=resolved_env, cwd=child_cwd, stdin_data=stdin_bytes
+            )
+            popen: subprocess.Popen[Any] | None = None
             if spawned is not None:
-                stdout_fd = spawned.stdout_fd
-                stderr_fd = spawned.stderr_fd
-                stdin_fd = spawned.stdin_fd
+                proc: Any = spawned
             else:
-                assert popen is not None
-                assert popen.stdout is not None and popen.stderr is not None
-                if stdin_bytes is not None:
-                    assert popen.stdin is not None
-                    stdin_fd = os.dup(popen.stdin.fileno())
-                    popen.stdin.close()
-            pidfd = _pin_pidfd(proc.pid)
-            if isinstance(proc, _PosixSpawnedProcess):
-                proc.start_waiter()
-            if popen is not None:
-                # Stream sources: the drain closes each stream exactly once.
-                out = _PipeDrain(popen.stdout, name="codecell-stdout-drain")
-                err = _PipeDrain(popen.stderr, name="codecell-stderr-drain")
-            else:
-                assert stdout_fd is not None and stderr_fd is not None
-                out = _PipeDrain(stdout_fd, name="codecell-stdout-drain")
-                err = _PipeDrain(stderr_fd, name="codecell-stderr-drain")
-            out.start()
-            err.start()
-            if stdin_bytes is not None:
-                assert stdin_fd is not None
-                writer = _StdinWriter(stdin_fd, stdin_bytes)
-                stdin_fd = None  # the writer owns it now, also if start() fails
-                writer.start()
-            try:
-                proc.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-        finally:
-            try:
-                try:
-                    if isinstance(proc, _PosixSpawnedProcess):
-                        proc.start_waiter()  # no-op when already running
-                    _terminate_group(proc)
-                finally:
-                    if writer is not None:
-                        writer.stop_and_join(_DRAIN_JOIN_SECONDS)
-                    _close_fd(stdin_fd)  # never handed to a writer
-                    drains = [drain for drain in (out, err) if drain is not None]
-                    for drain in drains:
-                        drain.join(_DRAIN_GRACE_SECONDS)
-                    for drain in drains:
-                        drain.stop()
-                    for drain in drains:
-                        drain.join(_DRAIN_JOIN_SECONDS)
-                        drain.close()
-                    if out is None:
-                        _close_fd(stdout_fd)
-                    if err is None:
-                        _close_fd(stderr_fd)
-                    if popen is not None:
-                        for stream in (popen.stdin, popen.stdout, popen.stderr):
-                            if stream is not None:
-                                with contextlib.suppress(Exception):
-                                    stream.close()
-            finally:
-                _close_fd(pidfd)
+                popen = subprocess.Popen(
+                    argv,
+                    stdin=subprocess.PIPE if stdin_bytes is not None else subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=resolved_env,
+                    cwd=child_cwd,
+                    **_spawn_kwargs(),
+                )
+                proc = popen
 
-        assert out is not None and err is not None
-        stdout = out.text()
-        stderr = err.text()
-        return_code = -1 if timed_out else int(proc.returncode)
-        return CodeResult(
-            stdout=stdout,
-            stderr=stderr,
-            return_code=return_code,
-            timed_out=timed_out,
-        )
+            # The child exists from here on: any failure below must still kill
+            # its group and close every descriptor, so all setup is inside the try.
+            stdout_fd: int | None = None
+            stderr_fd: int | None = None
+            stdin_fd: int | None = None
+            out: _PipeDrain | None = None
+            err: _PipeDrain | None = None
+            writer: _StdinWriter | None = None
+            pidfd: int | None = None
+            timed_out = False
+            try:
+                if spawned is not None:
+                    stdout_fd = spawned.stdout_fd
+                    stderr_fd = spawned.stderr_fd
+                    stdin_fd = spawned.stdin_fd
+                else:
+                    assert popen is not None
+                    assert popen.stdout is not None and popen.stderr is not None
+                    if stdin_bytes is not None:
+                        assert popen.stdin is not None
+                        stdin_fd = os.dup(popen.stdin.fileno())
+                        popen.stdin.close()
+                pidfd = _pin_pidfd(proc.pid)
+                if isinstance(proc, _PosixSpawnedProcess):
+                    proc.start_waiter()
+                if popen is not None:
+                    # Stream sources: the drain closes each stream exactly once.
+                    out = _PipeDrain(popen.stdout, name="codecell-stdout-drain")
+                    err = _PipeDrain(popen.stderr, name="codecell-stderr-drain")
+                else:
+                    assert stdout_fd is not None and stderr_fd is not None
+                    out = _PipeDrain(stdout_fd, name="codecell-stdout-drain")
+                    err = _PipeDrain(stderr_fd, name="codecell-stderr-drain")
+                out.start()
+                err.start()
+                if stdin_bytes is not None:
+                    assert stdin_fd is not None
+                    writer = _StdinWriter(stdin_fd, stdin_bytes)
+                    stdin_fd = None  # the writer owns it now, also if start() fails
+                    writer.start()
+                try:
+                    proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+            finally:
+                try:
+                    try:
+                        if isinstance(proc, _PosixSpawnedProcess):
+                            proc.start_waiter()  # no-op when already running
+                        _terminate_group(proc)
+                    finally:
+                        if writer is not None:
+                            writer.stop_and_join(_DRAIN_JOIN_SECONDS)
+                        _close_fd(stdin_fd)  # never handed to a writer
+                        drains = [drain for drain in (out, err) if drain is not None]
+                        for drain in drains:
+                            drain.join(_DRAIN_GRACE_SECONDS)
+                        for drain in drains:
+                            drain.stop()
+                        for drain in drains:
+                            drain.join(_DRAIN_JOIN_SECONDS)
+                            drain.close()
+                        if out is None:
+                            _close_fd(stdout_fd)
+                        if err is None:
+                            _close_fd(stderr_fd)
+                        if popen is not None:
+                            for stream in (popen.stdin, popen.stdout, popen.stderr):
+                                if stream is not None:
+                                    with contextlib.suppress(Exception):
+                                        stream.close()
+                finally:
+                    _close_fd(pidfd)
+
+            assert out is not None and err is not None
+            stdout = out.text()
+            stderr = err.text()
+            return_code = -1 if timed_out else int(proc.returncode)
+            return CodeResult(
+                stdout=stdout,
+                stderr=stderr,
+                return_code=return_code,
+                timed_out=timed_out,
+            )
+
+        finally:
+            if lease is not None:
+                lease.release()
 
 
 def _codec_failure_reply(line: str, exc: CodecError) -> str | None:
@@ -1402,6 +1512,9 @@ class IpcSubprocessRuntime(BaseRuntime):
         cwd: str | os.PathLike[str] | None = None,
         workspace: str | os.PathLike[str] | None = None,
         stdin: str | bytes | None = None,
+        dependencies: str | None = None,
+        dependencies_kind: str = "requirements",
+        dependencies_extra: str | None = None,
     ) -> CodeResult:
         """Execute code in a subprocess with IPC tool calling.
 
@@ -1443,6 +1556,23 @@ class IpcSubprocessRuntime(BaseRuntime):
                 UTF-8, ``bytes`` verbatim); ``None`` gives immediate EOF.
                 Delivered on a separate path from the tool-call protocol and
                 capped at :data:`MAX_INPUT_BYTES`.
+            dependencies: Optional dependency manifest text.  ``None``,
+                ``""``, or a manifest that parses to no requirements (only
+                whitespace/comments) keeps the host interpreter.  Otherwise
+                the manifest is parsed before spawning, resolved and
+                provisioned into a leased disposable venv, and the user-code
+                executor process starts with ``lease.interpreter`` while the
+                supervisor stays on the parent's interpreter (it owns the host
+                protocol).  The Python validator's interpreter command must
+                be shaped ``[executable, ..., "-c"]``.
+                The launcher loads the parent's ``codecell`` package through a
+                controlled file-location spec so stdlib and venv site-packages
+                stay ahead of host packages during bootstrap; ``env`` still
+                applies to the executor and never carries the interpreter
+                path.  Requires a Python validator.
+            dependencies_kind: ``"requirements"`` (default) or
+                ``"pyproject"``.
+            dependencies_extra: Optional pyproject extras group name.
 
         Returns:
             A :class:`CodeResult` with captured output.  A child that ends
@@ -1457,7 +1587,13 @@ class IpcSubprocessRuntime(BaseRuntime):
                 ``cwd`` and ``workspace`` are set, or if ``stdin`` exceeds
                 :data:`MAX_INPUT_BYTES`.
             SyntaxError: If the code cannot be parsed.
-            NotImplementedError: If namespace is passed for non-Python.
+            ManifestRejected: If the dependency manifest is refused.
+            DependencyError: If resolution, provisioning, or the codecell
+                integrity check fails.
+            OfflineMiss: In offline mode when no cached environment (or
+                configured wheelhouse) provides the manifest's wheels.
+            NotImplementedError: If namespace is passed for non-Python, or
+                ``dependencies`` is used with a non-Python validator.
         """
         self._validator.validate(code)
 
@@ -1472,6 +1608,22 @@ class IpcSubprocessRuntime(BaseRuntime):
                 "Only Python runtimes support callable namespace."
             )
 
+        if dependencies is not None and not isinstance(dependencies, str):
+            raise TypeError("dependencies must be a str or None")
+        requirements = None
+        if dependencies is not None and dependencies != "":
+            if self.lang != "python":
+                raise NotImplementedError(
+                    f"dependency environments require a Python validator, not {self.lang!r}"
+                )
+            requirements = parse_dependency_manifest(
+                dependencies, kind=dependencies_kind, extra=dependencies_extra
+            )
+            if not requirements:
+                requirements = None
+        if requirements is not None:
+            _validate_dependency_validator(self._validator)
+
         resolved_env, child_cwd, stdin_bytes = _prepare_context(env, cwd, workspace, stdin)
         stdin_b64 = (
             base64.b64encode(stdin_bytes).decode("ascii") if stdin_bytes is not None else None
@@ -1483,81 +1635,97 @@ class IpcSubprocessRuntime(BaseRuntime):
             for name, fn in namespace.items():
                 tool_docs[name] = getattr(fn, "__doc__", None)
 
-        # The parent is non-dumpable while the child tree runs (Linux), so
-        # the executor cannot reopen the parent's pipe ends via /proc.
-        with _non_dumpable_parent():
-            # Spawn subprocess running the bootstrap script
-            proc = subprocess.Popen(
-                _bootstrap_command(),
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                env=_default_env(),
-                **_spawn_kwargs(),
+        lease = None
+        if requirements is not None:
+            assert dependencies is not None
+            lease = lease_dependency_environment(
+                dependencies,
+                kind=dependencies_kind,
+                extra=dependencies_extra,
+                requirements=requirements,
             )
-            pidfd: int | None = None
-            drain: _PipeDrain | None = None
-            result: CodeResult | None = None
-            try:
-                pidfd = _pin_pidfd(proc.pid)
-                assert proc.stderr is not None
-                drain = _PipeDrain(proc.stderr)
-                drain.start()
-                result = self._dispatch_loop(
-                    proc,
-                    code,
-                    tool_docs,
-                    namespace or {},
-                    timeout,
-                    max_tool_calls,
-                    tool_timeout,
-                    env=resolved_env,
-                    cwd=child_cwd,
-                    stdin_b64=stdin_b64,
+
+        try:
+            # The parent is non-dumpable while the child tree runs (Linux), so
+            # the executor cannot reopen the parent's pipe ends via /proc.
+            with _non_dumpable_parent():
+                # Spawn subprocess running the bootstrap script
+                proc = subprocess.Popen(
+                    _bootstrap_command(lease.interpreter)
+                    if lease is not None
+                    else _bootstrap_command(),
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=_default_env(),
+                    **_spawn_kwargs(),
                 )
-            finally:
-                # Give the leader a bounded chance to finish its own shutdown
-                # (atexit handlers), then tear down anything left in the group.
-                # The nested finally keeps teardown running even when the
-                # exception that brought us here (e.g. KeyboardInterrupt) is
-                # still in flight.
+                pidfd: int | None = None
+                drain: _PipeDrain | None = None
+                result: CodeResult | None = None
                 try:
-                    # On cancellation the child is torn down at once; the
-                    # atexit window only helps a child that is finishing.
-                    if result is not None:
-                        with contextlib.suppress(subprocess.TimeoutExpired):
-                            proc.wait(timeout=_ATEXIT_SECONDS)
+                    pidfd = _pin_pidfd(proc.pid)
+                    assert proc.stderr is not None
+                    drain = _PipeDrain(proc.stderr)
+                    drain.start()
+                    result = self._dispatch_loop(
+                        proc,
+                        code,
+                        tool_docs,
+                        namespace or {},
+                        timeout,
+                        max_tool_calls,
+                        tool_timeout,
+                        env=resolved_env,
+                        cwd=child_cwd,
+                        stdin_b64=stdin_b64,
+                    )
                 finally:
+                    # Give the leader a bounded chance to finish its own shutdown
+                    # (atexit handlers), then tear down anything left in the group.
+                    # The nested finally keeps teardown running even when the
+                    # exception that brought us here (e.g. KeyboardInterrupt) is
+                    # still in flight.
                     try:
-                        _terminate_group(proc)
+                        # On cancellation the child is torn down at once; the
+                        # atexit window only helps a child that is finishing.
+                        if result is not None:
+                            with contextlib.suppress(subprocess.TimeoutExpired):
+                                proc.wait(timeout=_ATEXIT_SECONDS)
                     finally:
                         try:
-                            # Descendants may have inherited stderr; only after
-                            # the group is gone is EOF guaranteed.  An escaped
-                            # descendant can hold the pipe open, so the wait
-                            # is bounded and the drain is stopped afterwards.
-                            try:
-                                if drain is not None:
-                                    drain.join(_DRAIN_GRACE_SECONDS)
-                            finally:
-                                if drain is not None:
-                                    drain.stop()
-                                    drain.join(_DRAIN_JOIN_SECONDS)
+                            _terminate_group(proc)
                         finally:
-                            _close_fd(pidfd)
+                            try:
+                                # Descendants may have inherited stderr; only after
+                                # the group is gone is EOF guaranteed.  An escaped
+                                # descendant can hold the pipe open, so the wait
+                                # is bounded and the drain is stopped afterwards.
+                                try:
+                                    if drain is not None:
+                                        drain.join(_DRAIN_GRACE_SECONDS)
+                                finally:
+                                    if drain is not None:
+                                        drain.stop()
+                                        drain.join(_DRAIN_JOIN_SECONDS)
+                            finally:
+                                _close_fd(pidfd)
 
-            assert result is not None and drain is not None
-            drained, clipped = drain.snapshot()
-            if not drained and not clipped:
-                return result
-            return CodeResult(
-                stdout=result.stdout,
-                stderr=_merge_stderr(drained, clipped, result.stderr),
-                return_code=result.return_code,
-                timed_out=result.timed_out,
-                timeout_tool=result.timeout_tool,
-            )
+                assert result is not None and drain is not None
+                drained, clipped = drain.snapshot()
+                if not drained and not clipped:
+                    return result
+                return CodeResult(
+                    stdout=result.stdout,
+                    stderr=_merge_stderr(drained, clipped, result.stderr),
+                    return_code=result.return_code,
+                    timed_out=result.timed_out,
+                    timeout_tool=result.timeout_tool,
+                )
+        finally:
+            if lease is not None:
+                lease.release()
 
     def _dispatch_loop(
         self,
