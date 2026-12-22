@@ -432,3 +432,43 @@ side reaches across the wire.
 | Change | Issue | Effect on this document |
 |---|---|---|
 | Frame integrity across a shared interpreter | #21 | Implemented: supervisor/executor split, data-only internal channel, host frames built only by the supervisor, Linux non-dumpable (supervisor, executor, and calling parent during `execute()`), Windows Job Object with fallback, bounded supervisor queues. Residual same-uid kill/parent-proc after restore, non-Linux dumpable gaps, and Windows Job Object API failure are documented in §3 |
+
+## 10. Dependency environment description (#46)
+
+`codecell._deps_describe` renders the execution environment from the running
+interpreter and, when given, a `ResolvedSet`. The functions are pure: no
+network, no installs, no side effects, deterministic ordering, ASCII output.
+
+`describe_environment(resolved=None)` produces a multi-line text format
+marked by `format_version: 1` on its first line:
+
+- `interpreter:` line with `implementation` (`sys.implementation.name`),
+  `version` (`platform.python_version()`), `platform`
+  (`sysconfig.get_platform()`), `machine`, `os`, `venv=yes|no`,
+  `ensurepip=yes|no`, `codecell_python=>=3.10` (the supported Python range for
+  codecell itself), and `supported=yes|no` for the running interpreter.
+- When `resolved` is given, `resolved_for:` records the set's
+  `implementation`, `python` and `platform`.
+- Under `requested:` one indented line per requirement, sorted by name and
+  specifier: `name specifier -> version (wheel filename)` (or
+  `(no matching wheel)` when the set has none).
+- `transitive:` lists wheels not named by a requirement as
+  `name==version (wheel filename)`, sorted; `none` when empty.
+- Requirements dropped by environment markers are not shown; `ResolvedSet`
+  carries no record of them.
+
+`describe_for_tool_description(resolved=None, *, max_chars=1200)` returns a
+single-paragraph plain-text variant for embedding in a tool description. It
+truncates at a whitespace-token boundary if longer than `max_chars`, ending
+with ` ...(N more)` where `N` is the number of omitted tokens.
+
+Example:
+
+```
+format_version: 1
+interpreter: implementation=cpython version=3.12.3 platform=linux-x86_64 machine=x86_64 os=Linux venv=yes ensurepip=yes codecell_python=>=3.10 supported=yes
+resolved_for: implementation=cpython python=3.12.3 platform=linux_x86_64
+requested:
+  numpy>=1.26 -> 2.1.3 (numpy-2.1.3-cp312-cp312-linux_x86_64.whl)
+transitive: idna==3.7 (idna-3.7-py3-none-any.whl)
+```
