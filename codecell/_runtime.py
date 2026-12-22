@@ -206,7 +206,8 @@ def _prepare_context(
     All checks run first and have no side effects, so a rejected call leaves
     nothing behind; the workspace directory is created last unless
     ``create_workspace=False`` (the runtime calls :func:`_create_workspace`
-    after admission control accepts the call).
+    after admission control accepts the call and, when dependencies are
+    requested, after the provisioning permit is acquired).
 
     Returns:
         ``(child_env, child_cwd, stdin_bytes)``.
@@ -1107,23 +1108,27 @@ class SubprocessRuntime(BaseRuntime):
             dependency_count=len(requirements) if requirements is not None else 0,
             timeout=timeout,
         )
+        executed = False
         try:
-            if workspace is not None:
-                assert child_cwd is not None
-                _create_workspace(child_cwd)
-
             lease = None
             if requirements is not None:
                 assert dependencies is not None
                 with acquire_provisioning():
+                    if workspace is not None:
+                        assert child_cwd is not None
+                        _create_workspace(child_cwd)
                     lease = lease_dependency_environment(
                         dependencies,
                         kind=dependencies_kind,
                         extra=dependencies_extra,
                         requirements=requirements,
                     )
+            elif workspace is not None:
+                assert child_cwd is not None
+                _create_workspace(child_cwd)
 
             try:
+                admission.begin_execution()
                 argv = (
                     _dependency_interpreter_argv(self._validator, lease.interpreter, code)
                     if lease is not None
@@ -1146,6 +1151,7 @@ class SubprocessRuntime(BaseRuntime):
                         **_spawn_kwargs(),
                     )
                     proc = popen
+                executed = True
 
                 # The child exists from here on: any failure below must still kill
                 # its group and close every descriptor, so all setup is inside the try.
@@ -1235,7 +1241,7 @@ class SubprocessRuntime(BaseRuntime):
                 if lease is not None:
                     lease.release()
         finally:
-            admission.release(runtime="subprocess")
+            admission.release(runtime="subprocess", measured=executed)
 
 
 def _codec_failure_reply(line: str, exc: CodecError) -> str | None:
@@ -1671,23 +1677,27 @@ class IpcSubprocessRuntime(BaseRuntime):
             dependency_count=len(requirements) if requirements is not None else 0,
             timeout=timeout,
         )
+        executed = False
         try:
-            if workspace is not None:
-                assert child_cwd is not None
-                _create_workspace(child_cwd)
-
             lease = None
             if requirements is not None:
                 assert dependencies is not None
                 with acquire_provisioning():
+                    if workspace is not None:
+                        assert child_cwd is not None
+                        _create_workspace(child_cwd)
                     lease = lease_dependency_environment(
                         dependencies,
                         kind=dependencies_kind,
                         extra=dependencies_extra,
                         requirements=requirements,
                     )
+            elif workspace is not None:
+                assert child_cwd is not None
+                _create_workspace(child_cwd)
 
             try:
+                admission.begin_execution()
                 # The parent is non-dumpable while the child tree runs (Linux), so
                 # the executor cannot reopen the parent's pipe ends via /proc.
                 with _non_dumpable_parent():
@@ -1703,6 +1713,7 @@ class IpcSubprocessRuntime(BaseRuntime):
                         env=_default_env(),
                         **_spawn_kwargs(),
                     )
+                    executed = True
                     pidfd: int | None = None
                     drain: _PipeDrain | None = None
                     result: CodeResult | None = None
@@ -1769,7 +1780,7 @@ class IpcSubprocessRuntime(BaseRuntime):
                 if lease is not None:
                     lease.release()
         finally:
-            admission.release(runtime="ipc")
+            admission.release(runtime="ipc", measured=executed)
 
     def _dispatch_loop(
         self,

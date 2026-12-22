@@ -240,18 +240,25 @@ configure_admission(max_concurrent=2, max_queued=4, wait_timeout=2.0)
   `CODECELL_ADMISSION_WALL_UNITS_PER_SECOND`,
   `CODECELL_ADMISSION_RSS_UNITS_PER_MIB`,
   `CODECELL_ADMISSION_EWMA_ALPHA`.
-- Refusal raises `AdmissionRejected` (a `RuntimeError`) with `.reason`
-  (`"budget"`, `"concurrency"`, `"capacity"`, `"queue_full"`, `"timeout"`, or
-  `"provisioning"`) and `.estimated_units`. A rejected call spawns no process,
-  takes no lease, and writes no cache entry. The gate applies to both
+- Refusal raises `AdmissionRejected` (a picklable `RuntimeError`) with
+  `.reason` (`"budget"`, `"concurrency"`, `"capacity"`, `"queue_full"`,
+  `"timeout"`, or `"provisioning"`) and `.estimated_units`. An admission or
+  provisioning refusal spawns no process, creates no workspace, takes no
+  lease, and writes no cache entry. The gate applies to both
   `SubprocessRuntime` and `IpcSubprocessRuntime` (supervisor plus executor
   count as one execution) and separately caps dependency provisioning with
-  `max_provision`.
-- After each run, wall time, child CPU time, and peak RSS (best effort via
-  `resource.getrusage(RUSAGE_CHILDREN)`; approximate when executions overlap,
-  fallback to wall time elsewhere) update a per-workload EWMA (`plain` vs
-  `dependencies`) so future reservations adapt, and unused capacity is
-  refunded. Measurement failures never fail `execute()`.
+  `max_provision`. A non-finite or overflowing payload estimate (for example a
+  huge finite timeout with a large weight) is refused with `reason="budget"`,
+  never treated as a free estimate. A high EWMA factor clamps the reservation
+  to `capacity_units` instead of locking the workload class out.
+- After each completed execution (not after a pre-spawn failure), wall time,
+  child CPU time, and peak RSS (best effort via
+  `resource.getrusage(RUSAGE_CHILDREN)` from a baseline taken after
+  provisioning just before spawn, so provisioning children are excluded;
+  approximate when executions overlap, fallback to wall time elsewhere) update
+  a per-workload EWMA (`plain` vs `dependencies`) so future reservations
+  adapt, and unused capacity is refunded. Measurement failures never fail
+  `execute()`.
 - Admission is advisory, not a resource limit: memory, CPU, disk, and process
   count remain bounded only by the OS and rlimits (#30); `timeout` is the kill
   bound. A nested `execute()` from an IPC tool callback is a new admission

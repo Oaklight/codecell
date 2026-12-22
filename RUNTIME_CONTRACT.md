@@ -1365,9 +1365,9 @@ resource limits; hard per-process limits remain #30 (rlimits
 
 ### 15.1 Sealed configuration
 
-`configure_admission(**overrides) -> AdmissionConfig` calls
-`_admission._load_config(**overrides)` once and seals the frozen
-`AdmissionConfig` for the life of the process; a second call raises
+`configure_admission(**overrides) -> AdmissionConfig` loads and validates one
+configuration snapshot once and seals the frozen `AdmissionConfig` for the
+life of the process; a second call raises
 `ConfigurationSealedError` (the same class as `configure_dependencies`).
 `get_admission_config() -> AdmissionConfig` returns it; if
 `configure_admission` was never called, the first admission operation loads
@@ -1376,8 +1376,10 @@ environment changes have no effect. Explicit keyword arguments win over the
 environment; an explicit `None` means the built-in default for that field; an
 empty or whitespace-only environment value is unset. Unknown keys, wrong
 types (including booleans for numbers), non-finite values, and out-of-range
-values raise `ValueError`. Both functions and both types are exported from
-`codecell`.
+values raise `ValueError`; error messages preview at most 64 characters of a
+rejected value. Fields are validated in `AdmissionConfig` field order, so an
+invalid environment reports the same first error on every run. Both functions
+and both types are exported from `codecell`.
 
 | Field | Environment variable | Default |
 |---|---|---|
@@ -1396,6 +1398,10 @@ values raise `ValueError`. Both functions and both types are exported from
 | `ewma_alpha` | `CODECELL_ADMISSION_EWMA_ALPHA` | `0.25` (`(0, 1]`) |
 | `max_provision` | `CODECELL_ADMISSION_MAX_PROVISION` | `1` (integer >= 1) |
 
+Integer fields are capped at 100000. Float fields are capped at 1e9 except
+`wait_timeout` (<= 86400) and `ewma_alpha` (<= 1). Positive-only fields reject
+zero.
+
 ### 15.2 Payload estimate, gate, and rejection
 
 Each `execute()` computes a deterministic payload estimate before spawning or
@@ -1403,21 +1409,35 @@ provisioning:
 
 `payload = base_units + ceil(code_utf8_bytes / 1024) * code_units_per_kib +
 ceil(stdin_bytes / 1024) * stdin_units_per_kib + parsed_requirement_count *
-dependency_units_per_package + max(0, timeout) * timeout_units_per_second`
+dependency_units_per_package + timeout_term`
 
-`timeout=None` contributes no timeout term. The dependency term uses the
-parsed manifest's requirement count (not resolved wheel sizes) so admission
-never needs the resolver or the network. The workload class is `"plain"` when
-no requirements are present and `"dependencies"` otherwise. The gate reserves
-`payload * ewma_factor[class]` against `capacity_units` and consumes one of
-`max_concurrent` execution slots. One process-wide thread-safe gate applies
-to both runtimes; an IPC execution's supervisor and executor count as one
-execution.
+where `timeout_term = max(0, timeout) * timeout_units_per_second` only for a
+finite timeout. `None`, negative, infinite, and NaN timeouts contribute zero.
+`code_utf8_bytes` uses `len(code)` directly for ASCII strings and UTF-8 length
+otherwise. A total that overflows to a non-finite value (for example a huge
+finite timeout multiplied by a large per-second weight) is treated as
+`math.inf` and refused with `reason="budget"`, never as a free `0.0` estimate.
+The dependency term uses the parsed manifest's requirement count (not resolved
+wheel sizes) so admission never needs the resolver or the network. The
+workload class is `"plain"` when no requirements are present and
+`"dependencies"` otherwise.
+
+The gate reserves `estimate = min(payload * ewma_factor[class],
+capacity_units)` against `capacity_units` and consumes one of `max_concurrent`
+execution slots. A payload estimate that alone exceeds `capacity_units` (or is
+non-finite) is refused with `reason="budget"` and `estimated_units` set to the
+unclamped scaled estimate. A factor-driven estimate above capacity is clamped
+to `capacity_units` instead of refusing: a heavy workload class is serialized
+(one reservation fills capacity) rather than permanently locked out. One
+process-wide thread-safe gate applies to both runtimes; an IPC execution's
+supervisor and executor count as one execution.
 
 Admission runs after code, argument, and manifest validation and after
 `_prepare_context` validation, but before workspace creation, lease
-acquisition, dependency provisioning, or subprocess spawn. When a slot or
-capacity is unavailable:
+acquisition, dependency provisioning, or subprocess spawn. When dependencies
+are requested, the provisioning permit is acquired before workspace creation,
+so a provisioning rejection leaves no workspace created by this call. When a
+slot or capacity is unavailable:
 
 - if `wait_timeout == 0` or `max_queued == 0`, it refuses immediately
   (`reason="concurrency"` when execution slots are full, `reason="capacity"`
@@ -1429,36 +1449,50 @@ capacity is unavailable:
 - an estimate that alone exceeds `capacity_units` gets `reason="budget"`
   without queueing.
 
-Refusal raises `AdmissionRejected` (`RuntimeError`, exported from `codecell`)
-with `.reason` and `.estimated_units`. No process is spawned, no lease is
-taken, and no cache entry is written. Waiting is best-effort and not FIFO.
+Refusal raises `AdmissionRejected` (`RuntimeError`, exported from `codecell`,
+picklable with `reason` and `estimated_units` preserved) with `.reason` and
+`.estimated_units`. No process is spawned, no workspace is created, no lease
+is taken, and no cache entry is written. Waiting is best-effort and not FIFO.
 
 ### 15.3 Dependency provisioning cap
 
 `max_provision` bounds concurrent dependency provisioning runs (resolve,
 venv creation, pip install, and lease acquisition) across the process,
-independently of execution slots. The permit is acquired before
-`lease_dependency_environment` and released as soon as the lease returns (or
-on failure), so it is not held while user code runs. A refusal raises
-`AdmissionRejected(reason="provisioning")` and leaks no lease marker or cache
-entry; the execution reservation is still released by the outer `finally`.
-A provisioning waiter is bounded by `wait_timeout`.
+independently of execution slots. The permit is acquired before workspace
+creation and `lease_dependency_environment`, and released as soon as the lease
+returns (or on failure), so it is not held while user code runs. A refusal
+raises `AdmissionRejected(reason="provisioning")`, creates no workspace, and
+leaks no lease marker or cache entry; the execution reservation is still
+released by the outer `finally`. A provisioning waiter is bounded by
+`wait_timeout`.
 
 ### 15.4 Measurement, EWMA feedback, and refund
 
-On successful or failed exit the reservation is released in a `finally`
-block (normal return, exception, timeout, cancellation, and
-`KeyboardInterrupt`). Best-effort measurement records wall time, child CPU
-time, and peak child RSS:
+The reservation is released in a `finally` block on every exit path (normal
+return, exception, timeout, cancellation, and `KeyboardInterrupt`). Just
+before spawning the child, `acquire_execution`'s reservation calls
+`begin_execution()` to reset the wall-clock and `RUSAGE_CHILDREN` baselines,
+so provisioning children are excluded from the execution measurement and wall
+time runs from execution start to release, not from admission. A call whose
+child never started (workspace creation, lease/provisioning, or spawn failure)
+releases its slot and capacity with `measured=False`: it updates no EWMA
+factor and adds no consumed/refunded accounting. `AdmissionReservation.release`
+and `ProvisioningPermit.release` are idempotent and thread-safe; the gate
+release completes before the reservation is marked released.
 
-- wall time is `time.monotonic()` from admission to release;
+Best-effort measurement records wall time, child CPU time, and peak child RSS:
+
+- wall time is `_CLOCK()` (default `time.monotonic()`) from execution start
+  to release;
 - default Linux measurement takes a `resource.getrusage(RUSAGE_CHILDREN)`
-  delta for CPU seconds and peak-RSS growth. `RUSAGE_CHILDREN` is process-wide
-  and includes both runtimes' children, so with overlapping executions the
-  delta is attributed approximately to the finishing execution; the default
-  check is not a per-child counter. If `resource` is unavailable or fails,
-  measurement falls back to wall time only. Failures in measurement or in the
-  injected hook never change the result of `execute()`;
+  delta from the post-provisioning baseline to release for CPU seconds and
+  peak-RSS growth. `RUSAGE_CHILDREN` is process-wide and includes all
+  children of the process, so with overlapping executions the delta is
+  attributed approximately to the finishing execution; the default check is
+  not a per-child counter. If `resource` is unavailable or fails,
+  measurement falls back to wall time only. Failures in measurement or in
+  the injected hook never change the result of `execute()`; a non-finite
+  measured total is ignored rather than under-reported;
 - current peak RSS from `/proc/<pid>/status` is not sampled after the child is
   reaped; the `RUSAGE_CHILDREN` growth is the documented lower-bound
   approximation.
@@ -1467,13 +1501,15 @@ Measured cost in weighted units is `base_units + wall_seconds *
 wall_units_per_second + cpu_seconds * cpu_units_per_second + (max_rss_bytes /
 1MiB) * rss_units_per_mib`. The observed ratio `actual / payload` (clamped to
 `[0.05, 50]`) updates the class's EWMA factor with `ewma_alpha`; future
-reservations for that class use the updated factor, so repeated heavy runs
-reserve more and repeated light runs reserve less. The difference
-`max(0, reserved_units - actual_units)` is accounted as refunded: the full
-reserved capacity is returned to the gate on release and the measured actual
-feeds the EWMA. Tests inject deterministic measurements via the internal
-`_set_measurement_hook_for_tests` seam and a fake clock via
-`_set_clock_for_tests`.
+reservations for that class use `min(payload * factor, capacity_units)`, so
+repeated heavy runs reserve more (up to capacity) and repeated light runs
+reserve less. The difference `max(0, reserved_units - actual_units)` is
+accounted as refunded for measured runs: the full reserved capacity is
+returned to the gate on release and the measured actual feeds the EWMA.
+Tests inject deterministic measurements via the internal
+`_set_measurement_hook_for_tests` seam, a fake clock via
+`_set_clock_for_tests`, and queue/acquire hooks via
+`_set_queue_wait_hook_for_tests` / `_set_acquire_hook_for_tests`.
 
 ### 15.5 Lease/cache interaction, lock ordering, and nested execute
 

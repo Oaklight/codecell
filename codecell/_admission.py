@@ -16,23 +16,28 @@ Admission is advisory.  It bounds how many executions and dependency
 provisioning runs this process starts at once, and reserves weighted capacity
 units from a cheap payload estimate.  It is not an OS resource limit: memory,
 CPU, and disk are still bounded only by the caller's platform controls (see
-``THREAT_MODEL.md`` and #30).  After a run, measured wall time, CPU time, and
-peak RSS (best effort) feed an EWMA ratio per workload class so future
-estimates adapt; measurement failures never fail ``execute()``.
+``THREAT_MODEL.md`` and #30).  After a completed execution, measured wall time,
+CPU time, and peak RSS (best effort) feed an EWMA ratio per workload class so
+future estimates adapt; measurement failures never fail ``execute()``.
+Provisioning children run before the execution measurement baseline and are
+excluded, and pre-spawn failures never feed the EWMA.  A high EWMA factor caps
+the reservation at ``capacity_units`` instead of locking the workload class
+out; only a payload estimate that alone exceeds capacity (or overflows to a
+non-finite value) is refused with ``"budget"``.
 
-Rejection raises :class:`AdmissionRejected` (a ``RuntimeError``) with
-``reason`` one of ``"budget"`` (estimate alone exceeds capacity),
+Rejection raises :class:`AdmissionRejected` (a picklable ``RuntimeError``)
+with ``reason`` one of ``"budget"`` (payload estimate alone exceeds capacity),
 ``"concurrency"`` (execution slots full, no waiting configured),
 ``"capacity"`` (weighted capacity full, no waiting configured),
 ``"queue_full"`` (waiters already at ``max_queued``), ``"timeout"`` (waited
 ``wait_timeout`` seconds without a slot), or ``"provisioning"`` (dependency
 provisioning limit unavailable within ``wait_timeout``).  A rejected call
-spawns no process, takes no cache lease, and writes no cache entry.
+spawns no process, creates no workspace, takes no cache lease, and writes no
+cache entry.
 """
 
 from __future__ import annotations
 
-import contextlib
 import math
 import os
 import sys
@@ -99,7 +104,8 @@ class AdmissionConfig:
     max_provision: int = 1
 
 
-_CONFIG_FIELD_NAMES = frozenset(field.name for field in fields(AdmissionConfig))
+_CONFIG_FIELDS = tuple(field.name for field in fields(AdmissionConfig))
+_CONFIG_FIELD_NAMES = frozenset(_CONFIG_FIELDS)
 _ENV_NAMES = {
     "max_concurrent": "CODECELL_MAX_CONCURRENT",
     "max_queued": "CODECELL_MAX_QUEUED",
@@ -130,6 +136,9 @@ _CONFIG: AdmissionConfig | None = None
 _GATE: _AdmissionGate | None = None
 _MEASUREMENT_HOOK: Callable[[MeasurementContext], ExecutionMeasurement] | None = None
 _CLOCK: Callable[[], float] = time.monotonic
+_QUEUE_WAIT_HOOK: Callable[[], None] | None = None
+_ACQUIRE_HOOK: Callable[[], None] | None = None
+_PREVIEW_CHARS = 64
 
 
 class AdmissionRejected(RuntimeError):
@@ -138,7 +147,8 @@ class AdmissionRejected(RuntimeError):
     Attributes:
         reason: Short machine-readable reason: ``"budget"``,
             ``"concurrency"``, ``"capacity"``, ``"queue_full"``, ``"timeout"``,
-            or ``"provisioning"``.
+            or ``"provisioning"``.  ``"unknown"`` is the default when a
+            rejection is constructed without a reason.
         estimated_units: Estimated capacity units for the rejected execution,
             or ``0.0`` for provisioning rejections.
     """
@@ -147,12 +157,26 @@ class AdmissionRejected(RuntimeError):
         self,
         message: str,
         *,
-        reason: str,
+        reason: str = "unknown",
         estimated_units: float = 0.0,
     ) -> None:
         super().__init__(message)
         self.reason = reason
         self.estimated_units = estimated_units
+
+    def __reduce__(
+        self,
+    ) -> tuple[type[AdmissionRejected], tuple[str], dict[str, object]]:
+        message = self.args[0] if self.args else ""
+        return (
+            type(self),
+            (str(message),),
+            {"reason": self.reason, "estimated_units": self.estimated_units},
+        )
+
+    def __setstate__(self, state: dict[str, object] | None) -> None:
+        if state is not None:
+            self.__dict__.update(state)
 
 
 @dataclass(frozen=True)
@@ -184,39 +208,49 @@ def _env_text(env: Mapping[str, str], name: str) -> str | None:
     return text or None
 
 
+def _preview(value: object) -> str:
+    """Return a bounded ``repr`` for an error message (never echo huge input)."""
+    text = repr(value)
+    if len(text) <= _PREVIEW_CHARS:
+        return text
+    return f"{text[:_PREVIEW_CHARS]}... ({len(text)} chars)"
+
+
 def _parse_env_int(name: str, text: str) -> int:
     if not (text.isascii() and text.isdecimal()) or len(text) > _MAX_ENV_INT_DIGITS:
-        raise ValueError(f"{name} must be a non-negative integer of plain digits, got {text!r}")
+        raise ValueError(
+            f"{name} must be a non-negative integer of plain digits, got {_preview(text)}"
+        )
     return int(text)
 
 
 def _parse_env_float(name: str, text: str) -> float:
     if not text.isascii() or "_" in text:
-        raise ValueError(f"{name} must be a non-negative number, got {text!r}")
+        raise ValueError(f"{name} must be a non-negative number, got {_preview(text)}")
     try:
         value = float(text)
     except (ValueError, OverflowError) as exc:
-        raise ValueError(f"{name} must be a non-negative number, got {text!r}") from exc
+        raise ValueError(f"{name} must be a non-negative number, got {_preview(text)}") from exc
     if not math.isfinite(value):
-        raise ValueError(f"{name} must be finite, got {text!r}")
+        raise ValueError(f"{name} must be finite, got {_preview(text)}")
     return value
 
 
 def _coerce_int_value(value: object, name: str, env_name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"{name} ({env_name}) must be an integer, got {value!r}")
+        raise ValueError(f"{name} ({env_name}) must be an integer, got {_preview(value)}")
     return value
 
 
 def _coerce_float_value(value: object, name: str, env_name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{name} ({env_name}) must be a number, got {value!r}")
+        raise ValueError(f"{name} ({env_name}) must be a number, got {_preview(value)}")
     try:
         number = float(value)
     except OverflowError as exc:
-        raise ValueError(f"{name} ({env_name}) is too large: {value!r}") from exc
+        raise ValueError(f"{name} ({env_name}) is too large: {_preview(value)}") from exc
     if not math.isfinite(number):
-        raise ValueError(f"{name} ({env_name}) must be finite, got {value!r}")
+        raise ValueError(f"{name} ({env_name}) must be finite, got {_preview(value)}")
     return number
 
 
@@ -226,17 +260,21 @@ def _validate_field(name: str, value: object) -> object:
         number = _coerce_int_value(value, name, env_name)
         if number < 0 or number > _MAX_INT:
             raise ValueError(
-                f"{name} ({env_name}) must be between 0 and {_MAX_INT}, got {value!r}"
+                f"{name} ({env_name}) must be between 0 and {_MAX_INT}, got {_preview(value)}"
             )
         if name in _POSITIVE_INT_FIELDS and number <= 0:
-            raise ValueError(f"{name} ({env_name}) must be a positive integer, got {value!r}")
+            raise ValueError(
+                f"{name} ({env_name}) must be a positive integer, got {_preview(value)}"
+            )
         return number
     number_f = _coerce_float_value(value, name, env_name)
-    if number_f < 0 or number_f > _FLOAT_UPPER.get(name, _MAX_FLOAT):
-        upper = _FLOAT_UPPER.get(name, _MAX_FLOAT)
-        raise ValueError(f"{name} ({env_name}) must be between 0 and {upper}, got {value!r}")
+    upper = _FLOAT_UPPER.get(name, _MAX_FLOAT)
+    if number_f < 0 or number_f > upper:
+        raise ValueError(
+            f"{name} ({env_name}) must be between 0 and {upper:g}, got {_preview(value)}"
+        )
     if name in _POSITIVE_FLOAT_FIELDS and number_f <= 0:
-        raise ValueError(f"{name} ({env_name}) must be > 0, got {value!r}")
+        raise ValueError(f"{name} ({env_name}) must be > 0, got {_preview(value)}")
     return number_f
 
 
@@ -247,7 +285,9 @@ def _load_config(overrides: dict[str, object]) -> AdmissionConfig:
         raise ValueError(f"unknown admission override(s): {', '.join(sorted(unknown))}")
     defaults = AdmissionConfig()
     values: dict[str, object] = {}
-    for name in _CONFIG_FIELD_NAMES:
+    # Iterate in dataclass field order so validation errors are deterministic
+    # when several environment variables are invalid.
+    for name in _CONFIG_FIELDS:
         env_name = _ENV_NAMES[name]
         if name in overrides:
             raw = overrides[name]
@@ -313,13 +353,15 @@ def _get_gate() -> _AdmissionGate:
 
 
 def _reset_for_tests() -> None:
-    """Clear sealed config, gate state, hook, and clock (tests only)."""
-    global _CONFIG, _GATE, _MEASUREMENT_HOOK, _CLOCK
+    """Clear sealed config, gate state, hooks, and clock (tests only)."""
+    global _CONFIG, _GATE, _MEASUREMENT_HOOK, _CLOCK, _QUEUE_WAIT_HOOK, _ACQUIRE_HOOK
     with _CONFIG_LOCK:
         _CONFIG = None
         _GATE = None
     _MEASUREMENT_HOOK = None
     _CLOCK = time.monotonic
+    _QUEUE_WAIT_HOOK = None
+    _ACQUIRE_HOOK = None
 
 
 def _set_measurement_hook_for_tests(
@@ -336,6 +378,26 @@ def _set_clock_for_tests(clock: Callable[[], float] | None) -> None:
     _CLOCK = time.monotonic if clock is None else clock
 
 
+def _set_queue_wait_hook_for_tests(hook: Callable[[], None] | None) -> None:
+    """Install a hook called just before a queued caller waits (tests only).
+
+    The hook runs while the gate lock is held and must return immediately or
+    raise; it must not call back into the gate.
+    """
+    global _QUEUE_WAIT_HOOK
+    _QUEUE_WAIT_HOOK = hook
+
+
+def _set_acquire_hook_for_tests(hook: Callable[[], None] | None) -> None:
+    """Install a hook called after a successful acquisition (tests only).
+
+    The hook runs while the gate lock is held and must return immediately or
+    raise; it must not call back into the gate.
+    """
+    global _ACQUIRE_HOOK
+    _ACQUIRE_HOOK = hook
+
+
 def _kib(value: int) -> int:
     return math.ceil(value / 1024) if value > 0 else 0
 
@@ -348,11 +410,18 @@ def _payload_units(
     dependency_count: int,
     timeout: float | None,
 ) -> float:
-    code_len = len(code.encode("utf-8", "replace")) if isinstance(code, str) else 0
+    if isinstance(code, str):
+        # ASCII strings have identical UTF-8 length; only encode when needed.
+        code_len = len(code) if code.isascii() else len(code.encode("utf-8", "replace"))
+    else:
+        code_len = 0
     code_units = _kib(code_len) * config.code_units_per_kib
     stdin_len = len(stdin_bytes) if stdin_bytes is not None else 0
     stdin_units = _kib(stdin_len) * config.stdin_units_per_kib
-    dep_units = max(0, dependency_count) * config.dependency_units_per_package
+    try:
+        dep_units = max(0, dependency_count) * config.dependency_units_per_package
+    except OverflowError:
+        dep_units = math.inf
     timeout_units = 0.0
     if (
         isinstance(timeout, (int, float))
@@ -362,7 +431,11 @@ def _payload_units(
     ):
         timeout_units = timeout * config.timeout_units_per_second
     total = config.base_units + code_units + stdin_units + dep_units + timeout_units
-    return total if math.isfinite(total) and total > 0 else 0.0
+    if not math.isfinite(total) or total < 0:
+        # Overflow or non-finite components must never become a free (0.0)
+        # estimate; treat them as exceeding any capacity.
+        return math.inf
+    return total if total > 0 else 0.0
 
 
 class _AdmissionGate:
@@ -407,16 +480,23 @@ class _AdmissionGate:
         config = self.config
         with self._cond:
             factor = self._factors[workload]
-            estimate = payload_units * factor
-            if not math.isfinite(estimate) or estimate < 0:
-                estimate = payload_units
-            if estimate > config.capacity_units:
+            raw_estimate = payload_units * factor
+            if math.isnan(raw_estimate) or raw_estimate < 0:
+                raw_estimate = math.inf
+            if (
+                not math.isfinite(payload_units)
+                or payload_units < 0
+                or payload_units > config.capacity_units
+            ):
                 raise AdmissionRejected(
-                    f"estimated {estimate:g} capacity units exceeds capacity "
-                    f"{config.capacity_units:g}",
+                    f"payload estimate {payload_units:g} capacity units exceeds "
+                    f"capacity {config.capacity_units:g}",
                     reason="budget",
-                    estimated_units=estimate,
+                    estimated_units=raw_estimate,
                 )
+            # A factor-driven estimate above capacity is clamped so a heavy
+            # workload class is serialized instead of permanently refused.
+            estimate = min(raw_estimate, config.capacity_units)
             deadline = _CLOCK() + config.wait_timeout
             while True:
                 slot_available = self._active < config.max_concurrent
@@ -424,7 +504,7 @@ class _AdmissionGate:
                 if slot_available and capacity_available:
                     self._active += 1
                     self._reserved += estimate
-                    return AdmissionReservation(
+                    reservation = AdmissionReservation(
                         gate=self,
                         reserved_units=estimate,
                         payload_units=payload_units,
@@ -433,6 +513,10 @@ class _AdmissionGate:
                         started=_CLOCK(),
                         rusage_before=_sample_children_usage(),
                     )
+                    hook = _ACQUIRE_HOOK
+                    if hook is not None:
+                        hook()
+                    return reservation
                 slot_blocked = not slot_available
                 if config.wait_timeout <= 0 or config.max_queued <= 0:
                     reason = "concurrency" if slot_blocked else "capacity"
@@ -459,6 +543,9 @@ class _AdmissionGate:
                     )
                 self._queued += 1
                 try:
+                    hook = _QUEUE_WAIT_HOOK
+                    if hook is not None:
+                        hook()
                     self._cond.wait(timeout=remaining)
                 finally:
                     self._queued -= 1
@@ -485,7 +572,12 @@ class _AdmissionGate:
 
 
 class AdmissionReservation:
-    """An admitted execution's reservation; release in a ``finally`` block."""
+    """An admitted execution's reservation; release in a ``finally`` block.
+
+    Call :meth:`begin_execution` immediately before spawning the child so the
+    measurement baseline excludes provisioning children and wall time starts
+    at execution rather than admission.
+    """
 
     def __init__(
         self,
@@ -505,6 +597,7 @@ class AdmissionReservation:
         self._timeout = timeout
         self._started = started
         self._rusage_before = rusage_before
+        self._release_lock = threading.Lock()
         self._released = False
 
     def __enter__(self) -> AdmissionReservation:
@@ -513,41 +606,60 @@ class AdmissionReservation:
     def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
         self.release()
 
-    def release(self, *, runtime: str = "runtime") -> None:
+    def begin_execution(self) -> None:
+        """Reset wall and child-usage baselines to just before the child starts.
+
+        Provisioning runs before this call, so its children do not pollute the
+        execution's ``RUSAGE_CHILDREN`` delta.
+        """
+        try:
+            started = _CLOCK()
+        except BaseException:
+            started = self._started
+        self._started = started
+        self._rusage_before = _sample_children_usage()
+
+    def release(self, *, runtime: str = "runtime", measured: bool = True) -> None:
         """Release the slot and capacity, feeding measurement into the EWMA.
 
-        Idempotent.  Measurement failures are swallowed so they never change
-        the outcome of ``execute()``.
+        Idempotent and thread-safe.  Measurement failures are swallowed so they
+        never change the outcome of ``execute()``.  ``measured=False`` marks a
+        call whose child never ran (lease, workspace, or spawn failure): the
+        slot and capacity are released without EWMA feedback or refund
+        accounting.  The gate release happens before the reservation is marked
+        released, so a gate failure leaves it retryable.
         """
-        if self._released:
-            return
-        self._released = True
-        try:
-            wall_seconds = max(0.0, _CLOCK() - self._started)
-        except BaseException:
-            wall_seconds = 0.0
-        measurement: ExecutionMeasurement | None = None
-        hook = _MEASUREMENT_HOOK
-        ctx = MeasurementContext(
-            runtime=runtime,
-            workload=self.workload,
-            payload_units=self.payload_units,
-            reserved_units=self.reserved_units,
-            wall_seconds=wall_seconds,
-            timeout=self._timeout,
-        )
-        try:
-            if hook is not None:
-                measurement = hook(ctx)
-            else:
-                measurement = _default_measurement(ctx, self._rusage_before)
-        except BaseException:
-            measurement = ExecutionMeasurement(wall_seconds=wall_seconds)
-        if not isinstance(measurement, ExecutionMeasurement):
-            measurement = ExecutionMeasurement(wall_seconds=wall_seconds)
-        actual = _actual_units(self._gate.config, measurement)
-        with contextlib.suppress(BaseException):
+        with self._release_lock:
+            if self._released:
+                return
+            actual: float | None = None
+            if measured:
+                try:
+                    wall_seconds = max(0.0, _CLOCK() - self._started)
+                except BaseException:
+                    wall_seconds = 0.0
+                measurement: ExecutionMeasurement | None = None
+                hook = _MEASUREMENT_HOOK
+                ctx = MeasurementContext(
+                    runtime=runtime,
+                    workload=self.workload,
+                    payload_units=self.payload_units,
+                    reserved_units=self.reserved_units,
+                    wall_seconds=wall_seconds,
+                    timeout=self._timeout,
+                )
+                try:
+                    if hook is not None:
+                        measurement = hook(ctx)
+                    else:
+                        measurement = _default_measurement(ctx, self._rusage_before)
+                except BaseException:
+                    measurement = ExecutionMeasurement(wall_seconds=wall_seconds)
+                if not isinstance(measurement, ExecutionMeasurement):
+                    measurement = ExecutionMeasurement(wall_seconds=wall_seconds)
+                actual = _actual_units(self._gate.config, measurement)
             self._gate.release_reservation(self, actual)
+            self._released = True
 
 
 class ProvisioningPermit:
@@ -555,6 +667,7 @@ class ProvisioningPermit:
 
     def __init__(self, gate: _AdmissionGate) -> None:
         self._gate = gate
+        self._release_lock = threading.Lock()
         self._released = False
 
     def __enter__(self) -> ProvisioningPermit:
@@ -564,13 +677,14 @@ class ProvisioningPermit:
         self.release()
 
     def release(self) -> None:
-        if self._released:
-            return
-        self._released = True
-        gate = self._gate
-        with gate._prov_cond:
-            gate._provisioning = max(0, gate._provisioning - 1)
-            gate._prov_cond.notify_all()
+        with self._release_lock:
+            if self._released:
+                return
+            gate = self._gate
+            with gate._prov_cond:
+                gate._provisioning = max(0, gate._provisioning - 1)
+                gate._prov_cond.notify_all()
+            self._released = True
 
 
 def acquire_execution(
@@ -611,7 +725,11 @@ def _actual_units(config: AdmissionConfig, measurement: ExecutionMeasurement) ->
         + cpu * config.cpu_units_per_second
         + (rss / (1024 * 1024)) * config.rss_units_per_mib
     )
-    return total if math.isfinite(total) and total >= 0 else config.base_units
+    if not math.isfinite(total) or total < 0:
+        # Non-finite/overflow measurement is ignored by release_reservation
+        # rather than under-reported as base_units.
+        return math.inf
+    return total
 
 
 def _sample_children_usage() -> tuple[float, int] | None:
@@ -620,6 +738,8 @@ def _sample_children_usage() -> tuple[float, int] | None:
     ``RUSAGE_CHILDREN`` covers all reaped children of the process, so with
     overlapping executions the delta is attributed to whichever execution
     finishes first.  This is an advisory estimate, not a per-child counter.
+    Provisioning children are excluded by taking the baseline in
+    :meth:`AdmissionReservation.begin_execution` immediately before spawn.
     """
     try:
         import resource

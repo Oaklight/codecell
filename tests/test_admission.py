@@ -8,6 +8,7 @@ integration checks.
 from __future__ import annotations
 
 import math
+import pickle
 import threading
 import time
 from pathlib import Path
@@ -68,13 +69,15 @@ def _snapshot() -> dict[str, object]:
     return admission._snapshot_for_tests()
 
 
-def _wait_for(predicate, timeout: float = 2.0) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return True
-        time.sleep(0.005)
-    return predicate()
+class _SequenceClock:
+    """Deterministic clock returning provided values, then a large fallback."""
+
+    def __init__(self, *values: float, after: float = 1.0e9) -> None:
+        self._values = iter(values)
+        self._after = after
+
+    def __call__(self) -> float:
+        return next(self._values, self._after)
 
 
 def test_admission_config_defaults_and_export() -> None:
@@ -186,20 +189,23 @@ def test_concurrency_cap_rejects_third_without_queueing() -> None:
 
 
 def test_wait_timeout_without_queue_refuses_immediately() -> None:
-    configure_admission(max_concurrent=1, max_queued=0, wait_timeout=1.0, capacity_units=100)
+    configure_admission(max_concurrent=1, max_queued=0, wait_timeout=5.0, capacity_units=100)
     held = acquire_execution(code="")
     try:
         started = time.monotonic()
         with pytest.raises(AdmissionRejected) as excinfo:
             acquire_execution(code="")
         assert excinfo.value.reason == "concurrency"
-        assert time.monotonic() - started < 0.5
+        # A bug that waited would sleep for wait_timeout (5 s); keep a wide bound.
+        assert time.monotonic() - started < 2.0
     finally:
         held.release()
 
 
 def test_bounded_queue_waits_and_rejects_when_full() -> None:
     configure_admission(max_concurrent=1, max_queued=1, wait_timeout=2.0, capacity_units=100)
+    entered = threading.Event()
+    admission._set_queue_wait_hook_for_tests(entered.set)
     held = acquire_execution(code="")
     outcome: dict[str, object] = {}
 
@@ -212,7 +218,8 @@ def test_bounded_queue_waits_and_rejects_when_full() -> None:
     thread = threading.Thread(target=waiter, name="admission-waiter")
     thread.start()
     try:
-        assert _wait_for(lambda: _snapshot()["queued"] == 1)
+        assert entered.wait(2.0)
+        assert _snapshot()["queued"] == 1
         with pytest.raises(AdmissionRejected) as excinfo:
             acquire_execution(code="")
         assert excinfo.value.reason == "queue_full"
@@ -225,6 +232,7 @@ def test_bounded_queue_waits_and_rejects_when_full() -> None:
         assert reservation is not None
         reservation.release()
     finally:
+        admission._set_queue_wait_hook_for_tests(None)
         held.release()
         thread.join(1.0)
     assert _snapshot()["active"] == 0
@@ -235,17 +243,16 @@ def test_bounded_queue_waits_and_rejects_when_full() -> None:
 def test_queue_wait_timeout_rejection() -> None:
     configure_admission(max_concurrent=1, max_queued=1, wait_timeout=0.05, capacity_units=100)
     held = acquire_execution(code="")
+    # deadline = 0.0 + 0.05; remaining = 0.001 (queues and waits briefly);
+    # the next clock reading is past the deadline, so the loop times out.
+    admission._set_clock_for_tests(_SequenceClock(0.0, 0.049))
     try:
-        started = time.monotonic()
         with pytest.raises(AdmissionRejected) as excinfo:
             acquire_execution(code="")
         assert excinfo.value.reason == "timeout"
-        elapsed = time.monotonic() - started
-        assert elapsed >= 0.03
-        assert elapsed < 2.0
         assert _snapshot()["queued"] == 0
     finally:
-        held.release()
+        held.release(measured=False)
 
 
 def test_capacity_full_is_reason_capacity_and_oversized_is_budget() -> None:
@@ -384,6 +391,13 @@ def test_runtime_timeout_releases_slot() -> None:
 def test_runtime_spawn_exception_releases_slot(monkeypatch: pytest.MonkeyPatch) -> None:
     configure_admission(max_concurrent=1, max_queued=0, wait_timeout=0.0, capacity_units=100)
     runtime = SubprocessRuntime(NullValidator("python"))
+    hook_calls: list[object] = []
+
+    def hook(ctx: object) -> ExecutionMeasurement:
+        hook_calls.append(ctx)
+        return ExecutionMeasurement(wall_seconds=100.0)
+
+    admission._set_measurement_hook_for_tests(hook)
 
     def boom(*args: object, **kwargs: object) -> None:
         raise RuntimeError("spawn boom")
@@ -392,8 +406,14 @@ def test_runtime_spawn_exception_releases_slot(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(runtime_module.subprocess, "Popen", boom)
     with pytest.raises(RuntimeError, match="spawn boom"):
         runtime.execute("print(1)")
-    assert _snapshot()["active"] == 0
-    assert _snapshot()["reserved"] == 0.0
+    snapshot = _snapshot()
+    assert snapshot["active"] == 0
+    assert snapshot["reserved"] == 0.0
+    # A failed spawn never executed a child, so it must not feed the EWMA.
+    assert hook_calls == []
+    assert snapshot["factors"] == {"plain": 1.0, "dependencies": 1.0}
+    assert snapshot["consumed"] == 0.0
+    assert snapshot["refunded"] == 0.0
 
 
 def test_measured_usage_updates_ewma_and_keeps_workloads_separate() -> None:
@@ -479,17 +499,32 @@ def test_default_config_allows_sequential_calls_both_runtimes() -> None:
         assert _snapshot()["reserved"] == 0.0
 
 
-def test_real_runtime_concurrency_cap_with_threads() -> None:
+def test_real_runtime_concurrency_cap_with_threads(tmp_path: Path) -> None:
     configure_admission(max_concurrent=2, max_queued=0, wait_timeout=0.0, capacity_units=100)
+    stop = tmp_path / "stop"
+    worker_code = (
+        "import os, time\n"
+        f"while not os.path.exists({str(stop)!r}):\n"
+        "    time.sleep(0.01)\n"
+        "print('ok')\n"
+    )
+    admitted = threading.Event()
+    admitted_count = 0
+
+    def on_acquire() -> None:
+        nonlocal admitted_count
+        admitted_count += 1
+        if admitted_count >= 2:
+            admitted.set()
+
+    admission._set_acquire_hook_for_tests(on_acquire)
     runtime = SubprocessRuntime(NullValidator("python"))
     results: list[object] = []
     errors: list[BaseException] = []
 
     def worker() -> None:
         try:
-            results.append(
-                runtime.execute("import time; time.sleep(0.6); print('ok')", timeout=10)
-            )
+            results.append(runtime.execute(worker_code, timeout=20))
         except BaseException as exc:  # pragma: no cover - asserted below
             errors.append(exc)
 
@@ -497,17 +532,17 @@ def test_real_runtime_concurrency_cap_with_threads() -> None:
     for thread in threads:
         thread.start()
     try:
-        assert _wait_for(lambda: _snapshot()["active"] == 2)
-        started = time.monotonic()
+        assert admitted.wait(5.0)
+        assert _snapshot()["active"] == 2
         with pytest.raises(AdmissionRejected) as excinfo:
             runtime.execute("print(1)", timeout=10)
-        elapsed = time.monotonic() - started
         assert excinfo.value.reason == "concurrency"
-        assert elapsed < 0.3
         assert _snapshot()["active"] == 2
     finally:
+        stop.write_text("stop", encoding="utf-8")
+        admission._set_acquire_hook_for_tests(None)
         for thread in threads:
-            thread.join(10.0)
+            thread.join(20.0)
     assert not errors
     assert len(results) == 2
     assert all(getattr(result, "return_code", 1) == 0 for result in results)
@@ -537,3 +572,401 @@ def test_payload_estimate_components_are_finite() -> None:
         assert math.isclose(reservation.payload_units, 10.0)
         assert reservation.workload == "dependencies"
     assert reservation.reserved_units > 0
+
+
+def test_admission_rejected_is_picklable() -> None:
+    exc = AdmissionRejected("too large", reason="budget", estimated_units=12.5)
+    clone = pickle.loads(pickle.dumps(exc))
+    assert type(clone) is AdmissionRejected
+    assert str(clone) == "too large"
+    assert clone.reason == "budget"
+    assert clone.estimated_units == 12.5
+    default = AdmissionRejected("plain")
+    assert default.reason == "unknown"
+    default_clone = pickle.loads(pickle.dumps(default))
+    assert default_clone.reason == "unknown"
+    assert default_clone.estimated_units == 0.0
+
+
+def test_payload_overflow_is_budget_rejection() -> None:
+    configure_admission(
+        max_concurrent=1,
+        wait_timeout=0.0,
+        capacity_units=100.0,
+        timeout_units_per_second=1_000_000_000.0,
+    )
+    config = get_admission_config()
+    assert math.isinf(
+        admission._payload_units(
+            config, code="", stdin_bytes=None, dependency_count=0, timeout=1e308
+        )
+    )
+    with pytest.raises(AdmissionRejected) as excinfo:
+        acquire_execution(code="", timeout=1e308)
+    assert excinfo.value.reason == "budget"
+    assert math.isinf(excinfo.value.estimated_units)
+    assert _snapshot()["active"] == 0
+    assert _snapshot()["reserved"] == 0.0
+    gate = admission._get_gate()
+    for payload in (math.inf, math.nan, -1.0):
+        with pytest.raises(AdmissionRejected) as excinfo:
+            gate.acquire(payload, "plain", None)
+        assert excinfo.value.reason == "budget"
+        assert math.isinf(excinfo.value.estimated_units)
+
+
+def test_timeout_estimate_edge_cases() -> None:
+    configure_admission(
+        max_concurrent=4,
+        wait_timeout=0.0,
+        capacity_units=100.0,
+        base_units=1.0,
+        code_units_per_kib=0.0,
+        stdin_units_per_kib=0.0,
+        dependency_units_per_package=0.0,
+        timeout_units_per_second=0.5,
+    )
+    config = get_admission_config()
+    for timeout in (None, -5.0, 0.0, math.inf, -math.inf, math.nan):
+        units = admission._payload_units(
+            config,
+            code="",
+            stdin_bytes=None,
+            dependency_count=0,
+            timeout=timeout,
+        )
+        assert units == pytest.approx(1.0)
+    units = admission._payload_units(
+        config,
+        code="",
+        stdin_bytes=None,
+        dependency_count=0,
+        timeout=4.0,
+    )
+    assert units == pytest.approx(3.0)
+
+
+def test_high_ewma_factor_is_clamped_to_capacity_not_lockout() -> None:
+    configure_admission(
+        max_concurrent=4,
+        wait_timeout=0.0,
+        capacity_units=10.0,
+        base_units=1.0,
+        ewma_alpha=1.0,
+    )
+    admission._set_measurement_hook_for_tests(
+        lambda ctx: ExecutionMeasurement(wall_seconds=1000.0, cpu_seconds=0.0, max_rss_bytes=0)
+    )
+    with acquire_execution(code="") as reservation:
+        assert reservation.reserved_units == pytest.approx(1.0)
+    # actual = 1 + 1000 * 0.05 = 51; observed 51/1 -> clamped factor 50.
+    assert _snapshot()["factors"]["plain"] == pytest.approx(50.0)
+    with acquire_execution(code="") as reservation:
+        assert reservation.reserved_units == pytest.approx(10.0)
+        assert reservation.payload_units == pytest.approx(1.0)
+    assert _snapshot()["factors"]["plain"] == pytest.approx(50.0)
+    assert _snapshot()["active"] == 0
+    assert _snapshot()["reserved"] == 0.0
+
+
+def test_provisioning_usage_excluded_from_execution_measurement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    configure_admission(
+        max_concurrent=4,
+        wait_timeout=0.0,
+        capacity_units=1000.0,
+        base_units=1.0,
+        ewma_alpha=1.0,
+        cpu_units_per_second=1.0,
+        wall_units_per_second=0.0,
+        rss_units_per_mib=0.0,
+    )
+    samples = iter([(0.0, 0), (5.0, 0), (5.1, 0)])
+    monkeypatch.setattr(admission, "_sample_children_usage", lambda: next(samples))
+    admission._set_clock_for_tests(lambda: 100.0)
+    with acquire_execution(code="") as reservation:
+        reservation.begin_execution()
+    snapshot = _snapshot()
+    # Only the 0.1 s CPU delta after begin_execution counts, not 5.0 s provisioning.
+    assert snapshot["factors"]["plain"] == pytest.approx(1.1)
+    assert snapshot["consumed"] == pytest.approx(1.1)
+    assert snapshot["refunded"] == 0.0
+
+
+def test_lease_failure_after_admission_releases_reservation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    configure_admission(
+        max_concurrent=1,
+        wait_timeout=0.0,
+        capacity_units=100.0,
+        max_provision=1,
+    )
+    hook_calls: list[object] = []
+
+    def hook(ctx: object) -> ExecutionMeasurement:
+        hook_calls.append(ctx)
+        return ExecutionMeasurement(wall_seconds=100.0)
+
+    admission._set_measurement_hook_for_tests(hook)
+
+    def lease_boom(*args: object, **kwargs: object) -> object:
+        raise RuntimeError("lease boom")
+
+    monkeypatch.setattr(runtime_module, "lease_dependency_environment", lease_boom)
+    runtime = SubprocessRuntime(NullValidator("python"))
+    with pytest.raises(RuntimeError, match="lease boom"):
+        runtime.execute("print(1)", dependencies="numpy")
+    snapshot = _snapshot()
+    assert snapshot["active"] == 0
+    assert snapshot["reserved"] == 0.0
+    assert snapshot["provisioning"] == 0
+    assert snapshot["factors"] == {"plain": 1.0, "dependencies": 1.0}
+    assert snapshot["consumed"] == 0.0
+    assert hook_calls == []
+
+
+def test_workspace_creation_failure_releases_reservation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    configure_admission(max_concurrent=1, wait_timeout=0.0, capacity_units=100.0)
+    workspace = tmp_path / "new-workspace"
+
+    def workspace_boom(path: str) -> None:
+        raise ValueError(f"workspace boom: {path}")
+
+    monkeypatch.setattr(runtime_module, "_create_workspace", workspace_boom)
+    runtime = SubprocessRuntime(NullValidator("python"))
+    with pytest.raises(ValueError, match="workspace boom"):
+        runtime.execute("print(1)", workspace=workspace)
+    assert not workspace.exists()
+    snapshot = _snapshot()
+    assert snapshot["active"] == 0
+    assert snapshot["reserved"] == 0.0
+    assert snapshot["factors"] == {"plain": 1.0, "dependencies": 1.0}
+    assert snapshot["consumed"] == 0.0
+
+
+def test_provisioning_rejection_leaves_no_new_workspace(tmp_path: Path) -> None:
+    configure_admission(
+        max_concurrent=2,
+        max_provision=1,
+        wait_timeout=0.0,
+        capacity_units=100.0,
+    )
+    permit = acquire_provisioning()
+    workspace = tmp_path / "ws"
+    runtime = SubprocessRuntime(NullValidator("python"))
+    try:
+        with pytest.raises(AdmissionRejected) as excinfo:
+            runtime.execute("print(1)", dependencies="numpy", workspace=workspace)
+        assert excinfo.value.reason == "provisioning"
+        assert not workspace.exists()
+    finally:
+        permit.release()
+    assert _snapshot()["active"] == 0
+    assert _snapshot()["reserved"] == 0.0
+    assert _snapshot()["provisioning"] == 0
+
+
+def test_nested_execute_from_ipc_tool_callback_is_rejected_not_deadlocked() -> None:
+    configure_admission(
+        max_concurrent=1,
+        max_queued=0,
+        wait_timeout=0.0,
+        capacity_units=100.0,
+    )
+    runtime = IpcSubprocessRuntime(NullValidator("python"))
+
+    def nested_tool() -> str:
+        try:
+            runtime.execute("print('inner')", timeout=5)
+        except AdmissionRejected as exc:
+            return f"rejected:{exc.reason}"
+        return "admitted"
+
+    result = runtime.execute(
+        "print(nested_tool())",
+        namespace={"nested_tool": nested_tool},
+        timeout=15,
+    )
+    assert result.return_code == 0
+    assert result.stdout.strip() == "rejected:concurrency"
+    assert _snapshot()["active"] == 0
+    assert _snapshot()["reserved"] == 0.0
+
+
+def test_keyboard_interrupt_during_queue_wait_releases_slot() -> None:
+    configure_admission(
+        max_concurrent=1,
+        max_queued=1,
+        wait_timeout=5.0,
+        capacity_units=100.0,
+    )
+
+    def interrupt() -> None:
+        raise KeyboardInterrupt()
+
+    held = acquire_execution(code="")
+    admission._set_queue_wait_hook_for_tests(interrupt)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            acquire_execution(code="")
+        assert _snapshot()["queued"] == 0
+        assert _snapshot()["active"] == 1
+    finally:
+        admission._set_queue_wait_hook_for_tests(None)
+        held.release(measured=False)
+    assert _snapshot()["active"] == 0
+    assert _snapshot()["reserved"] == 0.0
+    with acquire_execution(code="") as reservation:
+        assert reservation.payload_units > 0
+    assert _snapshot()["active"] == 0
+
+
+def test_default_max_concurrent_saturation() -> None:
+    config = get_admission_config()
+    assert config.max_concurrent == 4
+    assert config.max_queued == 0
+    reservations = [acquire_execution(code="") for _ in range(4)]
+    try:
+        assert _snapshot()["active"] == 4
+        with pytest.raises(AdmissionRejected) as excinfo:
+            acquire_execution(code="")
+        assert excinfo.value.reason == "concurrency"
+        assert _snapshot()["active"] == 4
+    finally:
+        for reservation in reservations:
+            reservation.release(measured=False)
+    assert _snapshot()["active"] == 0
+    assert _snapshot()["reserved"] == 0.0
+
+
+def test_multiple_queued_waiters_are_eventually_admitted() -> None:
+    configure_admission(
+        max_concurrent=1,
+        max_queued=2,
+        wait_timeout=5.0,
+        capacity_units=100.0,
+    )
+    held = acquire_execution(code="")
+    queued_entered = threading.Event()
+    queued_count = 0
+    count_lock = threading.Lock()
+
+    def on_queue_wait() -> None:
+        nonlocal queued_count
+        with count_lock:
+            queued_count += 1
+            if queued_count >= 2:
+                queued_entered.set()
+
+    admission._set_queue_wait_hook_for_tests(on_queue_wait)
+    acquired = 0
+    errors: list[BaseException] = []
+    both_done = threading.Event()
+    acquired_lock = threading.Lock()
+
+    def waiter() -> None:
+        nonlocal acquired
+        try:
+            with acquire_execution(code=""), acquired_lock:
+                acquired += 1
+                if acquired == 2:
+                    both_done.set()
+        except BaseException as exc:  # pragma: no cover - asserted below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=waiter, name=f"admission-queued-{i}") for i in range(2)]
+    for thread in threads:
+        thread.start()
+    try:
+        assert queued_entered.wait(5.0)
+        assert _snapshot()["queued"] == 2
+        with pytest.raises(AdmissionRejected) as excinfo:
+            acquire_execution(code="")
+        assert excinfo.value.reason == "queue_full"
+        held.release(measured=False)
+        assert both_done.wait(5.0)
+    finally:
+        admission._set_queue_wait_hook_for_tests(None)
+        held.release(measured=False)
+        for thread in threads:
+            thread.join(5.0)
+    assert not errors
+    assert acquired == 2
+    assert _snapshot()["active"] == 0
+    assert _snapshot()["queued"] == 0
+    assert _snapshot()["reserved"] == 0.0
+
+
+def test_reservation_release_is_idempotent_and_thread_safe() -> None:
+    configure_admission(max_concurrent=2, wait_timeout=0.0, capacity_units=100.0)
+    reservation = acquire_execution(code="")
+    barrier = threading.Barrier(2)
+    errors: list[BaseException] = []
+
+    def releaser() -> None:
+        try:
+            barrier.wait(2.0)
+            reservation.release(measured=False)
+        except BaseException as exc:  # pragma: no cover - asserted below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=releaser) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(5.0)
+    assert not errors
+    assert _snapshot()["active"] == 0
+    assert _snapshot()["reserved"] == 0.0
+    assert _snapshot()["completed"] == 1
+    reservation.release(measured=False)
+    assert _snapshot()["completed"] == 1
+
+
+def test_reservation_release_retries_after_gate_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    configure_admission(max_concurrent=1, wait_timeout=0.0, capacity_units=100.0)
+    reservation = acquire_execution(code="")
+    gate = admission._get_gate()
+    original = gate.release_reservation
+    calls = 0
+
+    def flaky(res: object, actual: float | None) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("gate boom")
+        original(res, actual)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(gate, "release_reservation", flaky)
+    with pytest.raises(RuntimeError, match="gate boom"):
+        reservation.release(measured=False)
+    assert _snapshot()["active"] == 1
+    reservation.release(measured=False)
+    assert _snapshot()["active"] == 0
+    assert _snapshot()["reserved"] == 0.0
+
+
+def test_invalid_env_error_previews_long_value(monkeypatch: pytest.MonkeyPatch) -> None:
+    huge = "x" * 5000
+    monkeypatch.setenv("CODECELL_ADMISSION_WAIT_TIMEOUT", huge)
+    with pytest.raises(ValueError) as excinfo:
+        get_admission_config()
+    message = str(excinfo.value)
+    assert huge not in message
+    assert "chars)" in message
+    assert len(message) < 300
+
+
+def test_invalid_env_reports_deterministic_first_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CODECELL_MAX_CONCURRENT", "bad")
+    monkeypatch.setenv("CODECELL_ADMISSION_WAIT_TIMEOUT", "bad")
+    with pytest.raises(ValueError, match="max_concurrent"):
+        get_admission_config()
