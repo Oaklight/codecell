@@ -71,13 +71,21 @@ class Requirement:
 
 @dataclass(frozen=True)
 class ResolvedWheel:
-    """A concrete wheel chosen for the current interpreter."""
+    """A concrete wheel chosen for the current interpreter.
+
+    ``url`` is the URL the resolver's index reported for the wheel.  Offline
+    wheelhouse resolution records the local file path there; networked
+    provisioning uses it with :class:`~codecell._deps_env.NetworkWheelSource`.
+    It is not part of :meth:`ResolvedSet.spec_hash` so cached wheel sets stay
+    keyed by content, not by mirror location.
+    """
 
     name: str
     version: str
     filename: str
     sha256: str = ""
     size: int = 0
+    url: str = ""
 
 
 @dataclass(frozen=True)

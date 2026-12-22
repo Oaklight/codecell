@@ -115,8 +115,8 @@ Design
   :class:`WheelSource` protocol, whose ``fetch(wheel, dest_dir, *,
   timeout=None, max_bytes=None)`` receives the remaining build time and
   download-byte budget and enforces them while copying.  The default source
-  is a local wheelhouse; the networked source is wired in the integration
-  step.
+  online is a local wheelhouse when configured, otherwise
+  :class:`NetworkWheelSource`; offline is always the local wheelhouse.
 
 * Installs never touch the host interpreter and never run package code:
   wheels are downloaded/copied first, every wheel must declare a valid
@@ -180,18 +180,27 @@ import sysconfig
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 import warnings
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Protocol
 
+from . import _deps_manifest as _deps_manifest_module
 from ._deps_integrity import (
     MANIFEST_NAME,
     read_entry_manifest,
     touch_entry_manifest,
     verify_cache_entry,
     write_entry_manifest,
+)
+from ._deps_manifest import (
+    _HTTP_TIMEOUT,
+    _SameHostRedirectHandler,
+    _validate_fetch_url,
 )
 from ._deps_types import (
     BudgetExceeded,
@@ -213,6 +222,7 @@ _CACHE_KEY_HEX = 24
 _ENVS_DIR = "envs"
 _TMP_DIR = "tmp"
 _LOCKS_DIR = "locks"
+_MANIFESTS_DIR = "manifests"
 _VENV_DIR = "venv"
 _INUSE_DIR = "inuse"
 _BUILDING_MARKER = "building"
@@ -324,8 +334,8 @@ class _WheelhouseSource:
     ) -> str:
         if not self._wheelhouse:
             raise DependencyError(
-                "no wheel source configured: set config.wheelhouse for a local wheelhouse "
-                "(network wheel fetching is wired in the integration step)",
+                "no wheel source configured: set config.wheelhouse for a local "
+                "wheelhouse or leave it unset for network wheel fetching",
                 package=wheel.name,
                 reason="no-wheel-source",
             )
@@ -375,6 +385,167 @@ class _WheelhouseSource:
                 os.unlink(destination)
             raise
         return destination
+
+
+_IMPORTED_VALIDATE_FETCH_URL = _validate_fetch_url
+
+
+def _validate_wheel_url(url: str) -> str:
+    validator: Any = _validate_fetch_url
+    if validator is _IMPORTED_VALIDATE_FETCH_URL:
+        validator = _deps_manifest_module._validate_fetch_url
+    return validator(url)
+
+
+class NetworkWheelSource:
+    """Wheel source that downloads resolved wheels over HTTP(S).
+
+    The URL comes from :attr:`ResolvedWheel.url`.  It is validated with the
+    resolver's shared fetch-URL policy before opening (``https`` for public
+    hosts, ``http`` only for loopback; redirects are re-validated by the same
+    policy).  The download enforces the remaining ``timeout`` and
+    ``max_bytes`` while reading, requires and verifies the wheel's sha256,
+    and publishes the file into *dest_dir* with an atomic rename; a failed
+    download leaves no partial file.  The cache never selects this source in
+    offline mode.
+    """
+
+    def __init__(self, *, timeout: float = _HTTP_TIMEOUT) -> None:
+        self._default_timeout = float(timeout)
+
+    def fetch(
+        self,
+        wheel: ResolvedWheel,
+        dest_dir: str,
+        *,
+        timeout: float | None = None,
+        max_bytes: int | None = None,
+    ) -> str:
+        digest = _validate_wheel_digest(wheel)
+        filename = wheel.filename
+        if (
+            os.path.basename(filename) != filename
+            or filename in ("", ".", "..")
+            or "\\" in filename
+        ):
+            raise DependencyError(
+                f"invalid wheel filename {filename!r}",
+                package=wheel.name,
+                reason="invalid-wheel-filename",
+            )
+        url = wheel.url
+        if not isinstance(url, str) or not url:
+            raise DependencyError(
+                f"wheel {filename} has no download URL",
+                package=wheel.name,
+                reason="no-wheel-url",
+            )
+        validated = _validate_wheel_url(url)
+        host = (urllib.parse.urlsplit(validated).hostname or "").lower()
+        if max_bytes is not None and max_bytes < 0:
+            raise BudgetExceeded(
+                "wheel download byte budget is exhausted",
+                package=wheel.name,
+                reason="download-size",
+            )
+        now = time.monotonic()
+        deadline = None if timeout is None else now + max(0.0, float(timeout))
+        if deadline is not None and deadline <= now:
+            raise BudgetExceeded(
+                f"downloading wheel {filename} timed out",
+                package=wheel.name,
+                reason="timeout",
+            )
+        socket_timeout = self._default_timeout
+        if deadline is not None:
+            socket_timeout = max(0.001, min(socket_timeout, deadline - now))
+        opener = urllib.request.build_opener(_SameHostRedirectHandler(host))
+        request = urllib.request.Request(
+            validated,
+            headers={
+                "Accept": "application/octet-stream, */*;q=0.1",
+                "User-Agent": "codecell-deps/0.1",
+            },
+        )
+        os.makedirs(dest_dir, mode=0o700, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=f".{filename}.", suffix=".tmp", dir=dest_dir)
+        hasher = hashlib.sha256()
+        total = 0
+        try:
+            if os.name == "posix":
+                with contextlib.suppress(OSError):
+                    os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as outgoing:
+                fd = -1
+                with opener.open(request, timeout=socket_timeout) as response:
+                    while True:
+                        if deadline is not None and time.monotonic() > deadline:
+                            raise BudgetExceeded(
+                                f"downloading wheel {filename} timed out",
+                                package=wheel.name,
+                                reason="timeout",
+                            )
+                        chunk = response.read(_HASH_CHUNK)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if max_bytes is not None and total > max_bytes:
+                            raise BudgetExceeded(
+                                f"wheel {filename} download exceeds the remaining "
+                                "download byte budget",
+                                package=wheel.name,
+                                reason="download-size",
+                            )
+                        hasher.update(chunk)
+                        outgoing.write(chunk)
+                outgoing.flush()
+            actual = hasher.hexdigest()
+            if not hmac.compare_digest(actual, digest):
+                raise DependencyError(
+                    f"sha256 mismatch for {filename}: expected {digest}, got {actual}",
+                    package=wheel.name,
+                    reason="wheel-hash-mismatch",
+                )
+            destination = os.path.join(dest_dir, filename)
+            os.replace(tmp_path, destination)
+            tmp_path = None
+            return destination
+        except (BudgetExceeded, DependencyError):
+            raise
+        except urllib.error.HTTPError as exc:
+            if deadline is not None and time.monotonic() > deadline:
+                raise BudgetExceeded(
+                    f"downloading wheel {filename} timed out",
+                    package=wheel.name,
+                    reason="timeout",
+                ) from exc
+            raise DependencyError(
+                f"wheel download failed ({exc.code}): {validated}",
+                package=wheel.name,
+                reason="wheel-fetch-failed",
+            ) from exc
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            timed_out = isinstance(exc, TimeoutError) or isinstance(
+                getattr(exc, "reason", None), TimeoutError
+            )
+            if timed_out or (deadline is not None and time.monotonic() > deadline):
+                raise BudgetExceeded(
+                    f"downloading wheel {filename} timed out",
+                    package=wheel.name,
+                    reason="timeout",
+                ) from exc
+            raise DependencyError(
+                f"wheel download failed for {filename}: {exc}",
+                package=wheel.name,
+                reason="wheel-fetch-failed",
+            ) from exc
+        finally:
+            if fd != -1:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            if tmp_path is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_path)
 
 
 class _CacheLock:
@@ -1623,10 +1794,12 @@ class EnvironmentCache:
                 self._wheel_source: WheelSource = _WheelhouseSource(
                     config.wheelhouse, offline=True
                 )
+            elif wheel_source is not None:
+                self._wheel_source = wheel_source
+            elif config.wheelhouse is not None:
+                self._wheel_source = _WheelhouseSource(config.wheelhouse, offline=False)
             else:
-                self._wheel_source = wheel_source or _WheelhouseSource(
-                    config.wheelhouse, offline=False
-                )
+                self._wheel_source = NetworkWheelSource()
             self.sweep()
         except OSError as exc:
             raise DependencyError(
@@ -2376,6 +2549,54 @@ class EnvironmentCache:
         self._ensure_entry(resolved, lease=lease)
         return lease
 
+    def _collect_manifest_index(self, now: float) -> int:
+        """Remove expired, malformed, or abandoned manifest-index entries."""
+        manifests_dir = os.path.join(self._root, _MANIFESTS_DIR)
+        try:
+            names = sorted(os.listdir(manifests_dir))
+        except OSError:
+            return 0
+        removed = 0
+        for name in names:
+            path = os.path.join(manifests_dir, name)
+            try:
+                info = os.lstat(path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            if name.endswith(".json"):
+                try:
+                    with open(path, encoding="utf-8") as handle:
+                        data = json.load(handle)
+                except (OSError, ValueError, UnicodeDecodeError):
+                    data = None
+                expired = True
+                if isinstance(data, dict):
+                    created = data.get("created")
+                    last_used = data.get("last_used")
+                    if (
+                        isinstance(created, (int, float))
+                        and not isinstance(created, bool)
+                        and isinstance(last_used, (int, float))
+                        and not isinstance(last_used, bool)
+                        and math.isfinite(float(created))
+                        and math.isfinite(float(last_used))
+                    ):
+                        expired = (now - float(last_used)) > (self._config.entry_idle_ttl) or (
+                            now - float(created)
+                        ) > self._config.cache_ttl
+                if expired:
+                    with contextlib.suppress(OSError):
+                        os.unlink(path)
+                        removed += 1
+            elif name.startswith(".manifest-") and name.endswith(".tmp"):
+                if now - info.st_mtime > self._lock_stale_seconds:
+                    with contextlib.suppress(OSError):
+                        os.unlink(path)
+                        removed += 1
+        return removed
+
     def _collect_orphans(self, now: float) -> int:
         removed = 0
         try:
@@ -2477,6 +2698,7 @@ class EnvironmentCache:
             ):
                 return 0
         removed = self._collect_orphans(now)
+        removed += self._collect_manifest_index(now)
         envs_dir = self._envs_dir()
         try:
             names = sorted(os.listdir(envs_dir))
@@ -2520,6 +2742,7 @@ class EnvironmentCache:
         total = sum(item[2] for item in survivors)
         total += sum(_dir_size(path) for path in busy_paths)
         total += _dir_size(os.path.join(self._root, _TMP_DIR))
+        total += _dir_size(os.path.join(self._root, _MANIFESTS_DIR))
         if total > limit:
             survivors.sort(key=lambda item: (item[3], item[0]))
             for name, entry_dir, size, _last_used, leased in survivors:

@@ -34,8 +34,10 @@ The module has four parts:
   :class:`IntegrityError` on a mismatch (or on ``UNVERIFIABLE`` unless
   ``allow_unverified=True``).
 
-No call site for these checks exists yet.  Wiring them into the interpreter
-launch path is a later step; until then nothing in codecell calls them.
+``_deps_runtime`` calls :func:`load_config` through
+``configure_dependencies``/``get_dependency_config`` and calls
+:func:`verify_codecell_files` before dependency provisioning; ``_deps_env``
+calls the entry-manifest functions.
 
 Canonical cache-entry manifest format
 -------------------------------------
@@ -1354,7 +1356,8 @@ def verify_codecell_files(
     ``unlisted_bytecode`` otherwise.  Symlinks inside the package are refused.
 
     This is detection, not prevention: an attacker who rewrites both a module
-    and ``RECORD`` defeats it.  No call site exists yet.
+    and ``RECORD`` defeats it.  ``_deps_runtime`` calls it before dependency
+    provisioning with ``allow_unverified=True`` so source installs warn.
 
     Raises:
         IntegrityError: ``missing``, ``mismatch``, ``symlink``, ``special``,

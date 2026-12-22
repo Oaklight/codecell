@@ -3104,6 +3104,7 @@ class _Resolver:
                 filename=selection.filename,
                 sha256=selection.sha256,
                 size=selection.size,
+                url=selection.file.url,
             )
             for selection in sorted(selections.values(), key=lambda item: item.name)
         )
