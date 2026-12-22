@@ -432,3 +432,46 @@ side reaches across the wire.
 | Change | Issue | Effect on this document |
 |---|---|---|
 | Frame integrity across a shared interpreter | #21 | Implemented: supervisor/executor split, data-only internal channel, host frames built only by the supervisor, Linux non-dumpable (supervisor, executor, and calling parent during `execute()`), Windows Job Object with fallback, bounded supervisor queues. Residual same-uid kill/parent-proc after restore, non-Linux dumpable gaps, and Windows Job Object API failure are documented in §3 |
+
+## 10. Dependency manifests (#44)
+
+Dependency input is data, not instructions. `parse_manifest` accepts only
+PEP 508 requirements and two manifest shapes: `requirements.txt` text and
+`pyproject.toml` text (`[project].dependencies` plus one named
+`[project.optional-dependencies]` group). Everything that could change where
+code comes from or what runs at install time is refused with
+`ManifestRejected` and a `.package`/`.reason` pair:
+
+| Refused form | Reason code |
+|---|---|
+| direct URLs (`name @ https://...`, bare URLs) | `url` |
+| VCS (`git+`, `hg+`, `svn+`, `bzr+`) | `vcs` |
+| local paths, `file:`, editable installs | `path`, `editable` |
+| nested `-r`/`-c` files | `nested_file` |
+| index options (`-i`, `--index-url`, `--extra-index-url`, `-f`, `--find-links`, `--no-index`, `--trusted-host`) | `index_option` |
+| any other option (`--pre`, `-U`, stray `--hash`) | `option` |
+| malformed requirement, specifier, or `--hash` digest | `bad_requirement` |
+| invalid or unknown marker variable | `bad_marker` |
+| invalid or unsupported TOML | `bad_toml` |
+
+Markers are evaluated against the current interpreter; entries whose marker is
+false are dropped. Names and extras are normalised per PEP 503/PEP 685.
+Hashes are accepted only as trailing `--hash=sha256:...` options on a
+requirement (also `sha384`/`sha512` syntax; resolution enforces pinned sha256).
+
+`resolve` is wheel-only and never installs or executes package code. It uses
+one index (`index_url`, PyPI by default; HTTPS only, plain HTTP only for
+localhost), reads PEP 691 JSON or PEP 503 HTML, uses PEP 658 metadata when
+exposed, and otherwise downloads the wheel into a temporary directory only to
+read `*.dist-info/METADATA`. No sdist is fetched or built. Candidates are
+filtered by PEP 425 tags for the current interpreter/platform (CPython/PyPy,
+manylinux/musllinux, macOS, Windows, pure `py3-none-any`) and by
+`Requires-Python` (index field and metadata). `Requires-Dist` is resolved
+transitively with extras and markers; incompatible constraints raise
+`ResolutionError(reason="conflict")`, missing or incompatible wheels raise
+`ResolutionError(reason="no_wheel")`. `Budgets` caps package count, download
+bytes, and total resolution time; overruns raise `BudgetExceeded`.
+`offline_wheelhouse` resolves only from local `*.whl` files and performs no
+network access. The index layer is injectable (`Index` protocol with
+`list_files`/`fetch_metadata`/`fetch_wheel`), so unit tests run with a fake
+index and no network.
