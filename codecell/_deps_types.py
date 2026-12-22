@@ -136,7 +136,9 @@ class DepsConfig:
     changes are ignored.
 
     Attributes:
-        cache_dir: Cache root, or ``None`` for the per-OS default.
+        cache_dir: Cache root.  ``load_config`` always resolves the per-OS
+            default from its environment snapshot and stores an absolute path
+            here; a bare ``DepsConfig()`` may still carry ``None``.
         offline: When true, no network access; only cached environments or
             ``wheelhouse`` are used.
         index_url: The single package index, or ``None`` for PyPI.
