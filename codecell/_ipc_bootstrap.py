@@ -24,8 +24,22 @@ host frame ``type``):
 Supervisor -> executor frames:
 
     {"kind": "init",   "protocol": 1, "tools": {"add": "doc"}, "code": "..."}
+    {"kind": "init",   "protocol": 1, "tools": ..., "code": ...,
+     "stdin": "<base64 bytes>"}                     # optional user stdin
     {"kind": "result", "protocol": 1, "value": 3}  # host ``result`` fields
     {"kind": "eof",    "protocol": 1}
+
+Execution context (#9).  The host ``init`` frame may carry ``env`` (a
+``str``-to-``str`` mapping), ``cwd`` (absolute directory), and ``stdin``
+(base64 of the user's stdin bytes).  The supervisor starts the executor
+with that ``env`` and ``cwd``; the executor installs the decoded stdin by
+pointing its own fd 0 at a temporary file (closed after ``dup2``) before
+user code runs, so user stdin never travels on a protocol descriptor and
+needs no extra inherited handle on Windows.  The supervisor itself keeps
+the platform allow-list environment and the caller's cwd.  The executor
+bootstrap removes cwd entries from ``sys.path`` while runtime modules
+import (a workspace may contain a shadowing ``codecell`` or stdlib module),
+then restores the original path before user code runs.
 
 The supervisor validates the internal frames and is the only process that
 writes host frames: ``out``, ``call``, and exactly one supervisor-built
@@ -542,12 +556,24 @@ class _ExecutorWriteFailed(Exception):
 
 
 def _executor_command() -> list[str]:
-    """Run the executor bootstrap from the supervisor's own package tree."""
+    """Run the executor bootstrap from the supervisor's own package tree.
+
+    ``cwd`` may be a caller workspace that contains a module shadowing the
+    standard library or ``codecell``.  Cwd entries are removed from
+    ``sys.path`` only while the runtime modules import, then restored so
+    user code still sees the platform's normal ``python -c`` path.
+    """
     package_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     code = (
-        "import sys; "
+        "import os, sys; "
+        "_path = list(sys.path); "
+        "_cwd = os.path.normcase(os.path.abspath(os.getcwd())); "
+        "sys.path[:] = [p for p in sys.path if p not in ('', '.') and "
+        "os.path.normcase(os.path.abspath(p)) != _cwd]; "
         f"sys.path.insert(0, {package_root!r}); "
-        "from codecell._ipc_executor import main; main()"
+        "from codecell._ipc_executor import main; "
+        "sys.path[:] = _path; "
+        "main()"
     )
     return [sys.executable, "-c", code]
 
@@ -961,6 +987,17 @@ def main() -> None:
 
     raw_tools = init["tools"]
     code: str = init["code"]
+    raw_env = init.get("env")
+    if isinstance(raw_env, dict) and all(
+        isinstance(key, str) and isinstance(value, str) for key, value in raw_env.items()
+    ):
+        exec_env: dict[str, str] | None = raw_env
+    else:
+        exec_env = None
+    raw_cwd = init.get("cwd")
+    exec_cwd: str | None = raw_cwd if isinstance(raw_cwd, str) else None
+    raw_stdin = init.get("stdin")
+    stdin_b64: str | None = raw_stdin if isinstance(raw_stdin, str) else None
 
     from ._runtime import MAX_OUTPUT_BYTES
 
@@ -982,6 +1019,11 @@ def main() -> None:
                 )
             else:
                 job_covers_self = _assign_current_process_to_job(job)
+        exec_popen_kwargs: dict[str, Any] = {}
+        if exec_env is not None:
+            exec_popen_kwargs["env"] = exec_env
+        if exec_cwd is not None:
+            exec_popen_kwargs["cwd"] = exec_cwd
         try:
             proc = subprocess.Popen(
                 _executor_command(),
@@ -992,6 +1034,7 @@ def main() -> None:
                 encoding="utf-8",
                 errors="replace",
                 close_fds=True,
+                **exec_popen_kwargs,
             )
         except OSError as exc:
             write_host_line(
@@ -1024,14 +1067,15 @@ def main() -> None:
         )
         stderr_thread.start()
         try:
-            init_internal = dumps(
-                {
-                    "kind": KIND_INIT,
-                    "protocol": INTERNAL_PROTOCOL_VERSION,
-                    "tools": raw_tools,
-                    "code": code,
-                }
-            )
+            init_internal_fields: dict[str, Any] = {
+                "kind": KIND_INIT,
+                "protocol": INTERNAL_PROTOCOL_VERSION,
+                "tools": raw_tools,
+                "code": code,
+            }
+            if stdin_b64 is not None:
+                init_internal_fields["stdin"] = stdin_b64
+            init_internal = dumps(init_internal_fields)
             proc.stdin.write(init_internal + "\n")
             proc.stdin.flush()
         except (OSError, ValueError):

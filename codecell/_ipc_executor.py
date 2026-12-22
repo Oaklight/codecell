@@ -9,16 +9,23 @@ host ``done``, ``out``, or ``call`` frame, nor a host ``result``.
 
 On start the data pipes are relocated above fd 256 and fds 0/1 are pointed
 at ``os.devnull``, then the process is marked non-dumpable on Linux before
-any user code runs.  User code still shares this interpreter with the
-executor's data writer, so it can corrupt its own channel (self-DoS) or
-write data frames; the supervisor validates them and builds the host result.
+any user code runs.  If the supervisor's ``init`` frame carries a ``stdin``
+payload (#9), it is decoded and installed as fd 0 through a temporary file
+before user code runs; fd 0 never carries protocol frames.  User code still
+shares this interpreter with the executor's data writer, so it can corrupt
+its own channel (self-DoS) or write data frames; the supervisor validates
+them and builds the host result.
 """
 
 from __future__ import annotations
 
+import base64
+import binascii
 import builtins
 import contextlib
+import os
 import sys
+import tempfile
 import threading
 import traceback
 from collections.abc import Callable
@@ -45,6 +52,39 @@ from ._wire import (
     dumps,
     loads,
 )
+
+
+def _install_stdin(stdin_b64: str) -> str | None:
+    """Point fd 0 at a temporary file holding the decoded stdin payload.
+
+    Returns an error message when the payload cannot be installed, else
+    ``None``.  The temporary file is closed right after ``dup2``; fd 0
+    keeps the open file description, so user code reads the exact bytes
+    and then EOF.  No protocol descriptor is involved, and the file is
+    bounded by the parent's ``MAX_INPUT_BYTES``.
+    """
+    try:
+        data = base64.b64decode(stdin_b64, validate=True)
+    except (ValueError, binascii.Error) as exc:
+        return f"Invalid stdin payload: {exc}\n"
+    try:
+        with tempfile.TemporaryFile() as tmp:
+            tmp.write(data)
+            tmp.flush()
+            tmp.seek(0)
+            os.dup2(tmp.fileno(), 0)
+    except OSError as exc:
+        return f"Could not install stdin: {type(exc).__name__}: {exc}\n"
+    if os.name == "nt":
+        try:
+            import msvcrt
+
+            binary_flag = getattr(os, "O_BINARY", 0)
+            if binary_flag:
+                msvcrt.setmode(0, binary_flag)
+        except (ImportError, AttributeError, OSError):
+            pass
+    return None
 
 
 def main() -> None:
@@ -98,6 +138,20 @@ def main() -> None:
     else:
         tool_docs = {name: None for name in raw_tools}
     code: str = init["code"]
+
+    raw_stdin = init.get("stdin")
+    if isinstance(raw_stdin, str):
+        stdin_error = _install_stdin(raw_stdin)
+        if stdin_error is not None:
+            send_to_main(
+                {
+                    "kind": KIND_FINAL,
+                    "protocol": INTERNAL_PROTOCOL_VERSION,
+                    "rc": 1,
+                    "stderr": stdin_error,
+                }
+            )
+            return
 
     from ._runtime import MAX_OUTPUT_BYTES
 

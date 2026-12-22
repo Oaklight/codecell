@@ -16,6 +16,7 @@ Quick start::
 
 from ._errors import ToolError
 from ._runtime import (
+    MAX_INPUT_BYTES,
     MAX_OUTPUT_BYTES,
     BaseRuntime,
     IpcSubprocessRuntime,
@@ -34,6 +35,7 @@ __all__ = [
     "CodeResult",
     "CodecError",
     "IpcSubprocessRuntime",
+    "MAX_INPUT_BYTES",
     "MAX_OUTPUT_BYTES",
     "MAX_TOOL_VALUE_BYTES",
     "NullValidator",
