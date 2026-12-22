@@ -14,6 +14,12 @@ Quick start::
     print(result.stdout)  # "3\\n"
 """
 
+from ._admission import (
+    AdmissionConfig,
+    AdmissionRejected,
+    configure_admission,
+    get_admission_config,
+)
 from ._deps_runtime import (
     ConfigurationSealedError,
     configure_dependencies,
@@ -47,6 +53,8 @@ from ._wire import MAX_TOOL_VALUE_BYTES, PROTOCOL_VERSION, CodecError
 __version__ = "0.3.1"
 
 __all__ = [
+    "AdmissionConfig",
+    "AdmissionRejected",
     "BaseRuntime",
     "BudgetExceeded",
     "CodeResult",
@@ -68,9 +76,11 @@ __all__ = [
     "ToolError",
     "Validator",
     "__version__",
+    "configure_admission",
     "configure_dependencies",
     "describe_environment",
     "describe_for_tool_description",
+    "get_admission_config",
     "get_dependency_config",
     "truncate",
 ]
