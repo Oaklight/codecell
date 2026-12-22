@@ -38,7 +38,14 @@ def _child_env(runtime, **kwargs) -> dict[str, str]:
         **kwargs,
     )
     assert result.return_code == 0, result.stderr
-    return json.loads(result.stdout)
+    child_env = json.loads(result.stdout)
+    # Under a C/POSIX locale the interpreter coerces LC_CTYPE to C.UTF-8
+    # (PEP 538) when it starts, so the variable can appear without the
+    # caller having passed it.  Drop that one value; anything else is real.
+    coerced = child_env.get("LC_CTYPE") in ("C.UTF-8", "C.utf8", "UTF-8")
+    if coerced and "LC_CTYPE" not in (kwargs.get("env") or {}) and "LC_CTYPE" not in os.environ:
+        child_env.pop("LC_CTYPE")
+    return child_env
 
 
 class TestEnvironment:
