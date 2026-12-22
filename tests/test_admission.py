@@ -968,5 +968,5 @@ def test_invalid_env_reports_deterministic_first_error(
 ) -> None:
     monkeypatch.setenv("CODECELL_MAX_CONCURRENT", "bad")
     monkeypatch.setenv("CODECELL_ADMISSION_WAIT_TIMEOUT", "bad")
-    with pytest.raises(ValueError, match="max_concurrent"):
+    with pytest.raises(ValueError, match="CODECELL_MAX_CONCURRENT"):
         get_admission_config()
