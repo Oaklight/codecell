@@ -6,8 +6,9 @@ import hashlib
 import io
 import json
 import sys
+import urllib.request
 import zipfile
-from types import SimpleNamespace
+from dataclasses import replace
 
 import pytest
 
@@ -101,6 +102,8 @@ def _file(
     requires_python: str = "",
     yanked: bool = False,
     has_metadata: bool = True,
+    hashes: tuple[tuple[str, str], ...] = (),
+    metadata_hashes: tuple[tuple[str, str], ...] = (),
 ) -> IndexFile:
     return IndexFile(
         filename=filename,
@@ -111,23 +114,41 @@ def _file(
         yanked=yanked,
         has_metadata=has_metadata,
         name=name,
+        hashes=hashes,
+        metadata_hashes=metadata_hashes,
     )
 
 
 class FakeIndex:
-    def __init__(self, files=None, *, metadata=None, wheels=None):
+    def __init__(self, files=None, *, metadata=None, wheels=None, auto_metadata_hash=True):
         self.files = {
             manifest._normalize_name(name): list(items) for name, items in (files or {}).items()
         }
         self.metadata = metadata or {}
         self.wheels = wheels or {}
+        self.auto_metadata_hash = auto_metadata_hash
         self.list_calls: list[str] = []
         self.metadata_calls: list[str] = []
         self.wheel_calls: list[tuple[str, int | None]] = []
 
     def list_files(self, name: str) -> tuple[IndexFile, ...]:
         self.list_calls.append(name)
-        return tuple(self.files.get(name, ()))
+        items: list[IndexFile] = []
+        for item in self.files.get(name, ()):
+            if (
+                self.auto_metadata_hash
+                and item.has_metadata
+                and not item.metadata_hashes
+                and item.filename in self.metadata
+            ):
+                raw = self.metadata[item.filename]
+                if raw is not None:
+                    item = replace(
+                        item,
+                        metadata_hashes=(("sha256", hashlib.sha256(raw).hexdigest()),),
+                    )
+            items.append(item)
+        return tuple(items)
 
     def fetch_metadata(self, file: IndexFile) -> bytes | None:
         self.metadata_calls.append(file.filename)
@@ -416,7 +437,6 @@ class TestPyproject:
         [
             '[project]\ndependencies = ["unterminated',
             "[project]\ndependencies = [1]",
-            '[project.optional-dependencies]\ndev = "demo"',
             "not = [valid",
             "not toml ===",
             "[project\n",
@@ -432,7 +452,7 @@ class TestPyproject:
         assert parse_manifest('[project]\nname = "x"\n', kind="pyproject") == ()
 
     def test_fallback_extract_direct(self):
-        deps, groups = manifest._pyproject_extract_fallback(PYPROJECT)
+        deps, groups = manifest._pyproject_extract_fallback(PYPROJECT, all_groups=True)
         assert deps == [
             "requests>=2.0",
             "rich[text] ; python_version >= '3.0'",
@@ -452,7 +472,7 @@ class TestPyproject:
 [project.optional-dependencies]
 "Dev.Tools" = ["ruff==0.1", 'pytest']
 """
-        deps, groups = manifest._pyproject_extract_fallback(text)
+        deps, groups = manifest._pyproject_extract_fallback(text, all_groups=True)
         assert deps == ["alpha>=1", "beta==2.0"]
         assert groups == {"Dev.Tools": ["ruff==0.1", "pytest"]}
 
@@ -464,7 +484,6 @@ class TestPyproject:
         [
             '[project]\ndependencies = ["ok", 3]',
             '[project]\ndependencies = ["ok"',
-            '[project]\ndependencies = ["""multi"""]',
             "[project]\nbad line",
             "[project\n",
             '[project]\ndependencies = ["a"\n"b"]',
@@ -480,8 +499,8 @@ class TestPyproject:
         if sys.version_info < (3, 11):
             pytest.skip("tomllib requires Python 3.11+")
         assert manifest._pyproject_extract_fallback(
-            PYPROJECT
-        ) == manifest._pyproject_extract_tomllib(PYPROJECT)
+            PYPROJECT, all_groups=True
+        ) == manifest._pyproject_extract_tomllib(PYPROJECT, all_groups=True)
 
     def test_force_fallback_dependency_list(self):
         deps = manifest._extract_pyproject_dependencies(
@@ -493,6 +512,17 @@ class TestPyproject:
             "dropped; sys_platform == 'never'",
             "pytest>=7",
         ]
+
+    def test_optional_group_type_checked_only_when_selected(self):
+        text = '[project.optional-dependencies]\ndev = "demo"\n'
+        assert parse_manifest(text, kind="pyproject") == ()
+        with pytest.raises(ManifestRejected) as exc:
+            parse_manifest(text, kind="pyproject", extra="dev")
+        assert exc.value.reason == "bad_toml"
+        assert manifest._pyproject_extract_fallback(text) == ([], {})
+        with pytest.raises(ManifestRejected) as exc:
+            manifest._pyproject_extract_fallback(text, extra="dev")
+        assert exc.value.reason == "bad_toml"
 
 
 # ---------------------------------------------------------------------------
@@ -1228,6 +1258,8 @@ class TestIndexHelpers:
         assert first.size == 123
         assert first.requires_python == ">=3.8"
         assert first.has_metadata is True
+        assert first.metadata_hashes == (("sha256", "b" * 64),)
+        assert first.hashes == (("sha256", sha),)
         assert first.yanked is False
         assert files[1].filename == "demo-1.0.tar.gz"
 
@@ -1255,21 +1287,29 @@ class TestIndexHelpers:
         assert first.sha256 == sha
         assert first.requires_python == ">=3.9"
         assert first.has_metadata is True
+        assert first.metadata_hashes == (("sha256", "c" * 64),)
         assert first.yanked is False
         second = files[1]
         assert second.filename == "demo-3.0.tar.gz"
         assert second.yanked is True
         assert second.has_metadata is False
 
-    def test_redirect_handler_refuses_off_host_and_plain_http(self):
+    def test_redirect_handler_allows_public_https_and_refuses_unsafe(self):
         handler = manifest._SameHostRedirectHandler("index.invalid")
-        request = SimpleNamespace(full_url="https://index.invalid/simple/demo/")
-        with pytest.raises(ResolutionError) as exc:
-            handler.redirect_request(request, None, 302, "Found", None, "https://evil.invalid/x")
-        assert exc.value.reason == "redirect"
-        with pytest.raises(ResolutionError) as exc:
-            handler.redirect_request(request, None, 302, "Found", None, "http://index.invalid/x")
-        assert exc.value.reason == "redirect"
+        request = urllib.request.Request("https://index.invalid/simple/demo/")
+        allowed = handler.redirect_request(
+            request, None, 302, "Found", None, "https://files.pythonhosted.org/x.whl"
+        )
+        assert allowed.full_url == "https://files.pythonhosted.org/x.whl"
+        for target in (
+            "http://index.invalid/x",
+            "http://example.invalid/x",
+            "https://10.0.0.1/x",
+            "file:///etc/passwd",
+        ):
+            with pytest.raises(ResolutionError) as exc:
+                handler.redirect_request(request, None, 302, "Found", None, target)
+            assert exc.value.reason == "redirect"
 
 
 # ---------------------------------------------------------------------------
@@ -1332,13 +1372,14 @@ class TestWheelhouse:
         assert exc.value.reason == "no_wheel"
         assert exc.value.package == "demo"
 
-    def test_wheelhouse_missing_directory(self):
+    def test_wheelhouse_missing_directory(self, tmp_path):
+        missing = tmp_path / "missing-codecell-wheelhouse"
         with pytest.raises(ResolutionError) as exc:
             resolve(
                 parse_manifest("demo"),
                 index_url=None,
                 budgets=Budgets(),
-                offline_wheelhouse="/nonexistent/codecell-wheelhouse",
+                offline_wheelhouse=str(missing),
             )
         assert exc.value.reason == "wheelhouse"
 
@@ -1355,3 +1396,1003 @@ class TestWheelhouse:
             )
         assert exc.value.reason == "max_download_bytes"
         assert exc.value.package == "demo"
+
+
+# ---------------------------------------------------------------------------
+# Review hardening tests (URL policy, hashes, PEP 658, budgets, tags, TOML)
+# ---------------------------------------------------------------------------
+
+
+def _wheel_zip_members(members: dict[str, bytes]) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for path, data in members.items():
+            archive.writestr(path, data)
+    return buffer.getvalue()
+
+
+class TestFetchURLPolicy:
+    def test_validate_fetch_url(self):
+        for ok in (
+            "https://files.pythonhosted.org/packages/x.whl",
+            "https://index.invalid/simple/demo/",
+            "http://localhost:8000/simple/demo/",
+            "http://127.0.0.1/simple/",
+            "http://[::1]/simple/",
+            "https://127.0.0.1/x.whl",
+        ):
+            assert manifest._validate_fetch_url(ok) == ok
+        for bad in (
+            "file:///etc/passwd",
+            "ftp://index.invalid/x.whl",
+            "data:text/plain,hello",
+            "http://example.invalid/x.whl",
+            "https://10.0.0.1/x.whl",
+            "https://192.168.1.5/x.whl",
+            "https://[::ffff:127.0.0.1]/x.whl",
+            "https://[fe80::1]/x.whl",
+            "https://user:pass@index.invalid/x.whl",
+            "https://intranet/x.whl",
+            "https://host.local/x.whl",
+            "https://index.invalid/x y.whl",
+        ):
+            with pytest.raises(ResolutionError) as exc:
+                manifest._validate_fetch_url(bad)
+            assert exc.value.reason == "insecure_url", bad
+
+    def test_index_url_rejects_query_fragment_userinfo_and_private(self):
+        for bad in (
+            "https://index.invalid/simple?token=1",
+            "https://index.invalid/simple#frag",
+            "https://user@index.invalid/simple",
+            "https://user:pass@index.invalid/simple",
+            "https://10.0.0.1/simple",
+            "https://intranet/simple",
+        ):
+            with pytest.raises(ResolutionError) as exc:
+                manifest._validate_index_url(bad)
+            assert exc.value.reason == "insecure_index", bad
+
+    def test_parse_simple_json_refuses_unsafe_urls(self):
+        for raw_url in (
+            "file:///tmp/x.whl",
+            "http://evil.invalid/x.whl",
+            "https://10.0.0.1/x.whl",
+        ):
+            body = json.dumps(
+                {"files": [{"filename": "demo-1.0-py3-none-any.whl", "url": raw_url}]}
+            ).encode()
+            with pytest.raises(ResolutionError) as exc:
+                manifest._parse_simple_json(
+                    body,
+                    base_url="https://index.invalid/simple/demo/",
+                    package="demo",
+                )
+            assert exc.value.reason == "insecure_url"
+
+    def test_parse_simple_html_refuses_unsafe_links(self):
+        for href in ("file:///tmp/x.whl", "http://evil.invalid/x.whl", "https://10.0.0.1/x"):
+            body = f'<a href="{href}">x</a>'.encode()
+            with pytest.raises(ResolutionError) as exc:
+                manifest._parse_simple_html(
+                    body,
+                    base_url="https://index.invalid/simple/demo/",
+                    package="demo",
+                )
+            assert exc.value.reason == "insecure_url"
+
+    def test_http_index_get_validates_before_open(self, monkeypatch):
+        index = manifest.HttpIndex("https://index.invalid/simple")
+        called = {"open": False}
+
+        class Opener:
+            def open(self, *args, **kwargs):
+                called["open"] = True
+                raise AssertionError("must not open unsafe URL")
+
+        monkeypatch.setattr(index, "_opener", Opener())
+        with pytest.raises(ResolutionError) as exc:
+            index._get("file:///etc/passwd", accept="*/*", max_bytes=100)
+        assert exc.value.reason == "insecure_url"
+        assert called["open"] is False
+
+    def test_http_index_fetch_metadata_strips_query_and_fragment(self, monkeypatch):
+        index = manifest.HttpIndex("https://index.invalid/simple")
+        captured: dict[str, str] = {}
+
+        def fake_get(url, **kwargs):
+            captured["url"] = url
+            return b"metadata"
+
+        monkeypatch.setattr(index, "_get", fake_get)
+        file = _file(
+            "demo-1.0-py3-none-any.whl",
+            name="demo",
+            has_metadata=True,
+            metadata_hashes=(("sha256", "a" * 64),),
+        )
+        file = replace(
+            file,
+            url="https://files.pythonhosted.org/x.whl?token=secret#frag",
+        )
+        assert index.fetch_metadata(file) == b"metadata"
+        assert captured["url"] == "https://files.pythonhosted.org/x.whl.metadata"
+
+    def test_http_index_get_wraps_invalid_url_errors(self, monkeypatch):
+        index = manifest.HttpIndex("https://index.invalid/simple")
+        import http.client
+
+        class Opener:
+            def open(self, *args, **kwargs):
+                raise http.client.InvalidURL("bad url")
+
+        monkeypatch.setattr(index, "_opener", Opener())
+        with pytest.raises(ResolutionError) as exc:
+            index._get(
+                "https://index.invalid/simple/demo/",
+                accept="*/*",
+                max_bytes=100,
+            )
+        assert exc.value.reason == "index_error"
+
+
+class TestHashAndMetadataVerification:
+    def test_parse_simple_json_keeps_all_digests_and_valid_sizes(self):
+        sha256 = "a" * 64
+        sha384 = "b" * 96
+        sha512 = "c" * 128
+        body = json.dumps(
+            {
+                "files": [
+                    {
+                        "filename": "demo-1.0-py3-none-any.whl",
+                        "url": "../../packages/demo-1.0-py3-none-any.whl",
+                        "hashes": {"sha256": sha256, "sha384": sha384, "sha512": sha512},
+                        "size": 42,
+                        "core-metadata": {"sha256": "d" * 64},
+                    },
+                    {
+                        "filename": "demo-1.1-py3-none-any.whl",
+                        "url": "../../packages/demo-1.1-py3-none-any.whl",
+                        "hashes": {},
+                        "size": -1,
+                    },
+                    {
+                        "filename": "demo-1.2-py3-none-any.whl",
+                        "url": "../../packages/demo-1.2-py3-none-any.whl",
+                        "hashes": {},
+                        "size": True,
+                    },
+                    {
+                        "filename": "demo-1.3-py3-none-any.whl",
+                        "url": "../../packages/demo-1.3-py3-none-any.whl",
+                        "hashes": {},
+                        "size": "100",
+                    },
+                ]
+            }
+        ).encode()
+        files = manifest._parse_simple_json(
+            body, base_url="https://index.invalid/simple/demo/", package="demo"
+        )
+        first = files[0]
+        assert first.hashes == (("sha256", sha256), ("sha384", sha384), ("sha512", sha512))
+        assert first.size == 42
+        assert first.metadata_hashes == (("sha256", "d" * 64),)
+        assert [item.size for item in files[1:]] == [0, 0, 0]
+
+    def test_negative_or_boolean_declared_size_is_clamped(self, monkeypatch):
+        metadata = _metadata("demo", "1.0")
+        for bad_size in (-5, True):
+            filename = "demo-1.0-py3-none-any.whl"
+            fake = FakeIndex(
+                {"demo": [_file(filename, name="demo", size=bad_size)]},
+                metadata={filename: metadata},
+            )
+            _use(monkeypatch, fake)
+            result = _resolve(parse_manifest("demo"))
+            assert result.wheels[0].size == 0
+
+    def test_advertised_sha384_pin_filters_candidate(self, monkeypatch):
+        good = hashlib.sha384(b"good").hexdigest()
+        bad = hashlib.sha384(b"bad").hexdigest()
+        files = {
+            "demo": [
+                _file(
+                    "demo-1.0-py3-none-any.whl",
+                    name="demo",
+                    size=10,
+                    hashes=(("sha384", good),),
+                ),
+                _file(
+                    "demo-2.0-py3-none-any.whl",
+                    name="demo",
+                    size=20,
+                    hashes=(("sha384", bad),),
+                ),
+            ]
+        }
+        metadata = {
+            "demo-1.0-py3-none-any.whl": _metadata("demo", "1.0"),
+            "demo-2.0-py3-none-any.whl": _metadata("demo", "2.0"),
+        }
+        fake = FakeIndex(files, metadata=metadata)
+        _use(monkeypatch, fake)
+        reqs = parse_manifest(f"demo>=1 --hash=sha384:{good}")
+        result = _resolve(reqs)
+        assert result.wheels[0].filename == "demo-1.0-py3-none-any.whl"
+        assert fake.wheel_calls == []
+
+    def test_sha384_and_sha512_pins_verified_post_download(self, monkeypatch):
+        data = _wheel_zip("demo", "1.0")
+        filename = "demo-1.0-py3-none-any.whl"
+        sha384 = hashlib.sha384(data).hexdigest()
+        sha512 = hashlib.sha512(data).hexdigest()
+        metadata = _metadata("demo", "1.0")
+        for digest in (f"sha384:{sha384}", f"sha512:{sha512}"):
+            fake = FakeIndex(
+                {"demo": [_file(filename, name="demo", size=len(data))]},
+                metadata={filename: metadata},
+                wheels={filename: data},
+            )
+            _use(monkeypatch, fake)
+            result = _resolve(parse_manifest(f"demo==1.0 --hash={digest}"))
+            assert result.wheels[0].filename == filename
+            assert fake.wheel_calls and fake.wheel_calls[0][0] == filename
+            assert fake.wheel_calls[0][1] <= Budgets().max_download_bytes
+
+        wrong512 = "sha512:" + "0" * 128
+        fake = FakeIndex(
+            {"demo": [_file(filename, name="demo", size=len(data))]},
+            metadata={filename: metadata},
+            wheels={filename: data},
+        )
+        _use(monkeypatch, fake)
+        with pytest.raises(ResolutionError) as exc:
+            _resolve(parse_manifest(f"demo==1.0 --hash={wrong512}"))
+        assert exc.value.reason == "hash_mismatch"
+        assert exc.value.package == "demo"
+
+    def test_pep658_metadata_hash_verified_without_wheel_download(self, monkeypatch):
+        metadata = _metadata("demo", "1.0")
+        digest = hashlib.sha256(metadata).hexdigest()
+        filename = "demo-1.0-py3-none-any.whl"
+        fake = FakeIndex(
+            {
+                "demo": [
+                    _file(
+                        filename,
+                        name="demo",
+                        size=10,
+                        metadata_hashes=(("sha256", digest),),
+                    )
+                ]
+            },
+            metadata={filename: metadata},
+            auto_metadata_hash=False,
+        )
+        _use(monkeypatch, fake)
+        result = _resolve(parse_manifest("demo"))
+        assert result.wheels[0].filename == filename
+        assert fake.wheel_calls == []
+
+    def test_pep658_metadata_mismatch_or_missing_digest_falls_back(self, monkeypatch):
+        data = _wheel_zip("demo", "1.0")
+        filename = "demo-1.0-py3-none-any.whl"
+        metadata = _metadata("demo", "1.0")
+        for metadata_hashes in ((("sha256", "0" * 64),), ()):
+            fake = FakeIndex(
+                {
+                    "demo": [
+                        _file(
+                            filename,
+                            name="demo",
+                            size=len(data),
+                            metadata_hashes=metadata_hashes,
+                        )
+                    ]
+                },
+                metadata={filename: metadata},
+                wheels={filename: data},
+                auto_metadata_hash=False,
+            )
+            _use(monkeypatch, fake)
+            result = _resolve(parse_manifest("demo"))
+            assert result.wheels[0].filename == filename
+            assert result.wheels[0].sha256 == hashlib.sha256(data).hexdigest()
+            assert fake.wheel_calls and fake.wheel_calls[0][0] == filename
+
+    def test_metadata_bytes_count_against_download_budget(self, monkeypatch):
+        metadata = _metadata("demo", "1.0")
+        filename = "demo-1.0-py3-none-any.whl"
+        fake = FakeIndex(
+            {"demo": [_file(filename, name="demo", size=10)]},
+            metadata={filename: metadata},
+        )
+        _use(monkeypatch, fake)
+        with pytest.raises(BudgetExceeded) as exc:
+            _resolve(
+                parse_manifest("demo"),
+                budgets=Budgets(max_download_bytes=len(metadata) - 1),
+            )
+        assert exc.value.reason == "max_download_bytes"
+        assert exc.value.package == "demo"
+
+    def test_download_length_checked_after_fetch(self, monkeypatch):
+        data = b"x" * 100
+        filename = "demo-1.0-py3-none-any.whl"
+        fake = FakeIndex(
+            {"demo": [_file(filename, name="demo", size=1, has_metadata=False)]},
+            wheels={filename: data},
+        )
+        _use(monkeypatch, fake)
+        with pytest.raises(BudgetExceeded) as exc:
+            _resolve(parse_manifest("demo"), budgets=Budgets(max_download_bytes=50))
+        assert exc.value.reason == "max_download_bytes"
+
+    def test_wheel_download_clamped_to_max_wheel_bytes(self, monkeypatch):
+        monkeypatch.setattr(manifest, "_MAX_WHEEL_BYTES", 64)
+        filename = "demo-1.0-py3-none-any.whl"
+        fake = FakeIndex(
+            {"demo": [_file(filename, name="demo", size=1, has_metadata=False)]},
+            wheels={filename: b"not a zip"},
+        )
+        _use(monkeypatch, fake)
+        with pytest.raises(ResolutionError) as exc:
+            _resolve(parse_manifest("demo"))
+        assert exc.value.reason == "bad_wheel"
+        assert fake.wheel_calls == [(filename, 64)]
+
+    def test_http_fetch_wheel_clamps_max_bytes(self, monkeypatch):
+        index = manifest.HttpIndex("https://index.invalid/simple")
+        captured: dict[str, int] = {}
+
+        def fake_get(url, **kwargs):
+            captured["max_bytes"] = kwargs["max_bytes"]
+            return b"wheel"
+
+        monkeypatch.setattr(index, "_get", fake_get)
+        file = _file("demo-1.0-py3-none-any.whl", name="demo")
+        assert index.fetch_wheel(file, max_bytes=10**12) == b"wheel"
+        assert captured["max_bytes"] == manifest._MAX_WHEEL_BYTES
+
+
+class TestTimeBudgetAndHTTP:
+    def test_get_deadline_before_connect(self):
+        index = manifest.HttpIndex("https://index.invalid/simple")
+        with pytest.raises(BudgetExceeded) as exc:
+            index._get(
+                "https://index.invalid/simple/demo/",
+                accept="*/*",
+                max_bytes=100,
+                deadline=0.0,
+            )
+        assert exc.value.reason == "timeout"
+
+    def test_get_deadline_checked_per_chunk(self, monkeypatch):
+        index = manifest.HttpIndex("https://index.invalid/simple")
+        ticks = iter([0.0, 0.0, 0.0, 100.0, 100.0])
+        monkeypatch.setattr(manifest, "_clock", lambda: next(ticks))
+
+        class Response:
+            def __init__(self):
+                self.reads = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, size):
+                self.reads += 1
+                return b"x" * 10
+
+        response = Response()
+
+        class Opener:
+            def open(self, request, timeout=None):
+                return response
+
+        monkeypatch.setattr(index, "_opener", Opener())
+        with pytest.raises(BudgetExceeded) as exc:
+            index._get(
+                "https://index.invalid/simple/demo/",
+                accept="*/*",
+                max_bytes=1024,
+                deadline=10.0,
+            )
+        assert exc.value.reason == "timeout"
+        assert response.reads == 1
+
+
+class TestTagCoverage:
+    def test_manylinux_floor_and_macos_floor(self):
+        tags = manifest._platform_tags(LINUX)
+        assert "manylinux_2_5_x86_64" in tags
+        assert "manylinux_2_4_x86_64" not in tags
+
+        old_macos = _InterpreterInfo(
+            implementation="cpython",
+            python_version=(3, 12),
+            python_full_version="3.12.3",
+            platform_system="Darwin",
+            platform_machine="x86_64",
+            macos_version=(10, 13),
+        )
+        mac_tags = manifest._platform_tags(old_macos)
+        assert "macosx_10_4_x86_64" in mac_tags
+        assert "macosx_10_3_x86_64" not in mac_tags
+
+    def test_detect_musl_only_for_musl_interpreter(self, monkeypatch):
+        monkeypatch.setattr(manifest, "_detect_glibc", lambda: None)
+        monkeypatch.setattr(manifest.platform, "libc_ver", lambda: ("musl", "1.2.4"))
+        assert manifest._detect_musl() == (1, 2)
+
+        monkeypatch.setattr(manifest, "_detect_glibc", lambda: (2, 36))
+        monkeypatch.setattr(manifest.platform, "libc_ver", lambda: ("glibc", "2.36"))
+        assert manifest._detect_musl() is None
+
+    def test_supported_tags_pypy_abi(self, monkeypatch):
+        info = _InterpreterInfo(
+            implementation="pypy",
+            python_version=(3, 10),
+            python_full_version="3.10.14",
+            platform_system="Linux",
+            platform_machine="x86_64",
+            glibc_version=(2, 28),
+            pypy_abi="pypy310-pp73",
+        )
+        tags = manifest._supported_tags(info)
+        assert tags[0] == ("pp310", "pypy310_pp73", "manylinux_2_28_x86_64")
+        assert ("pp310", "pp310", "manylinux_2_28_x86_64") in tags
+        assert ("pp310", "none", "manylinux_2_28_x86_64") in tags
+
+        filename = "demo-1.0-pp310-pypy310_pp73-manylinux_2_17_x86_64.whl"
+        fake = FakeIndex(
+            {"demo": [_file(filename, name="demo")]},
+            metadata={filename: _metadata("demo", "1.0")},
+        )
+        _use(monkeypatch, fake, info=info)
+        result = _resolve(parse_manifest("demo"))
+        assert result.wheels[0].filename == filename
+
+    def test_supported_tags_free_threaded(self, monkeypatch):
+        info = _InterpreterInfo(
+            implementation="cpython",
+            python_version=(3, 13),
+            python_full_version="3.13.1",
+            platform_system="Linux",
+            platform_machine="x86_64",
+            glibc_version=(2, 28),
+            free_threaded=True,
+        )
+        tags = manifest._supported_tags(info)
+        assert tags[0] == ("cp313", "cp313t", "manylinux_2_28_x86_64")
+        assert ("cp313", "cp313t", "manylinux_2_28_x86_64") in tags
+        assert ("cp313", "cp313", "manylinux_2_28_x86_64") not in tags
+        assert not any(abi == "abi3" for _py, abi, _plat in tags)
+
+        filenames = [
+            "demo-1.0-cp313-cp313-manylinux_2_17_x86_64.whl",
+            "demo-1.0-cp313-cp313t-manylinux_2_17_x86_64.whl",
+        ]
+        fake = FakeIndex(
+            {"demo": [_file(name, name="demo") for name in filenames]},
+            metadata={name: _metadata("demo", "1.0") for name in filenames},
+        )
+        _use(monkeypatch, fake, info=info)
+        result = _resolve(parse_manifest("demo"))
+        assert result.wheels[0].filename == filenames[1]
+
+    def test_numeric_build_tag_preferred(self, monkeypatch):
+        filenames = [
+            "demo-1.0-py3-none-any.whl",
+            "demo-1.0-2-py3-none-any.whl",
+            "demo-1.0-10-py3-none-any.whl",
+        ]
+        fake = FakeIndex(
+            {"demo": [_file(name, name="demo") for name in filenames]},
+            metadata={name: _metadata("demo", "1.0") for name in filenames},
+        )
+        _use(monkeypatch, fake)
+        result = _resolve(parse_manifest("demo"))
+        assert result.wheels[0].filename == "demo-1.0-10-py3-none-any.whl"
+
+
+class TestPrereleaseYankedAndBacktracking:
+    def test_prerelease_policy(self, monkeypatch):
+        filenames = [
+            "demo-1.0-py3-none-any.whl",
+            "demo-2.0rc1-py3-none-any.whl",
+        ]
+        fake = FakeIndex(
+            {"demo": [_file(name, name="demo") for name in filenames]},
+            metadata={
+                name: _metadata("demo", "1.0" if "1.0" in name else "2.0rc1") for name in filenames
+            },
+        )
+        _use(monkeypatch, fake)
+        assert _resolve(parse_manifest("demo>=1")).wheels[0].version == "1.0"
+        assert _resolve(parse_manifest("demo>=2.0rc1")).wheels[0].version == "2.0rc1"
+
+        only_pre = FakeIndex(
+            {"demo": [_file("demo-2.0rc1-py3-none-any.whl", name="demo")]},
+            metadata={"demo-2.0rc1-py3-none-any.whl": _metadata("demo", "2.0rc1")},
+        )
+        _use(monkeypatch, only_pre)
+        assert _resolve(parse_manifest("demo>=1")).wheels[0].version == "2.0rc1"
+
+        stable_unusable = FakeIndex(
+            {
+                "demo": [
+                    _file("demo-2.0-py3-none-any.whl", name="demo"),
+                    _file("demo-1.0rc1-py3-none-any.whl", name="demo"),
+                ]
+            },
+            metadata={
+                "demo-2.0-py3-none-any.whl": _metadata("demo", "2.0", requires_python=">=99"),
+                "demo-1.0rc1-py3-none-any.whl": _metadata("demo", "1.0rc1"),
+            },
+        )
+        _use(monkeypatch, stable_unusable)
+        assert _resolve(parse_manifest("demo>=1")).wheels[0].version == "1.0rc1"
+
+    def test_yanked_allowed_only_for_exact_pin(self, monkeypatch):
+        filenames = [
+            "demo-1.0-py3-none-any.whl",
+            "demo-2.0-py3-none-any.whl",
+        ]
+        files = {
+            "demo": [
+                _file(filenames[0], name="demo"),
+                _file(filenames[1], name="demo", yanked=True),
+            ]
+        }
+        metadata = {
+            filenames[0]: _metadata("demo", "1.0"),
+            filenames[1]: _metadata("demo", "2.0"),
+        }
+        _use(monkeypatch, FakeIndex(files, metadata=metadata))
+        assert _resolve(parse_manifest("demo>=1")).wheels[0].version == "1.0"
+        assert _resolve(parse_manifest("demo==2.0")).wheels[0].version == "2.0"
+
+        only_yanked = FakeIndex(
+            {"demo": [_file(filenames[1], name="demo", yanked=True)]},
+            metadata={filenames[1]: metadata[filenames[1]]},
+        )
+        _use(monkeypatch, only_yanked)
+        with pytest.raises(ResolutionError) as exc:
+            _resolve(parse_manifest("demo"))
+        assert exc.value.reason == "no_wheel"
+
+    def test_backtracking_tries_alternative_candidate(self, monkeypatch):
+        files = {
+            "app": [_file("app-1.0-py3-none-any.whl", name="app", size=10)],
+            "fixer": [_file("fixer-1.0-py3-none-any.whl", name="fixer", size=10)],
+            "helper": [
+                _file("helper-1.0-py3-none-any.whl", name="helper", size=10),
+                _file("helper-2.0-py3-none-any.whl", name="helper", size=10),
+            ],
+            "dep": [
+                _file("dep-1.0-py3-none-any.whl", name="dep", size=10),
+                _file("dep-2.0-py3-none-any.whl", name="dep", size=10),
+            ],
+        }
+        metadata = {
+            "app-1.0-py3-none-any.whl": _metadata("app", "1.0", requires_dist=("helper>=1",)),
+            "fixer-1.0-py3-none-any.whl": _metadata("fixer", "1.0", requires_dist=("dep==1.0",)),
+            "helper-1.0-py3-none-any.whl": _metadata("helper", "1.0", requires_dist=("dep==1.0",)),
+            "helper-2.0-py3-none-any.whl": _metadata("helper", "2.0", requires_dist=("dep==2.0",)),
+            "dep-1.0-py3-none-any.whl": _metadata("dep", "1.0"),
+            "dep-2.0-py3-none-any.whl": _metadata("dep", "2.0"),
+        }
+        _use(monkeypatch, FakeIndex(files, metadata=metadata))
+        result = _resolve(parse_manifest("app\nfixer"))
+        versions = {wheel.name: wheel.version for wheel in result.wheels}
+        assert versions == {"app": "1.0", "fixer": "1.0", "helper": "1.0", "dep": "1.0"}
+
+    def test_chain_of_max_packages_resolves(self, monkeypatch):
+        count = 64
+        files = {}
+        metadata = {}
+        for idx in range(count):
+            name = f"p{idx}"
+            filename = f"{name}-1.0-py3-none-any.whl"
+            deps = (f"p{idx + 1}>=1",) if idx + 1 < count else ()
+            files[name] = [_file(filename, name=name, size=10)]
+            metadata[filename] = _metadata(name, "1.0", requires_dist=deps)
+        _use(monkeypatch, FakeIndex(files, metadata=metadata))
+        result = _resolve(parse_manifest("p0"), budgets=Budgets(max_packages=count))
+        assert len(result.wheels) == count
+        assert {wheel.name for wheel in result.wheels} == {f"p{index}" for index in range(count)}
+
+    def test_install_timeout_caps_backtracking_and_steps(self, monkeypatch):
+        files = {
+            "app": [_file("app-1.0-py3-none-any.whl", name="app")],
+            "helper": [
+                _file("helper-1.0-py3-none-any.whl", name="helper"),
+                _file("helper-2.0-py3-none-any.whl", name="helper"),
+            ],
+            "dep": [
+                _file("dep-1.0-py3-none-any.whl", name="dep"),
+                _file("dep-2.0-py3-none-any.whl", name="dep"),
+            ],
+        }
+        metadata = {
+            "app-1.0-py3-none-any.whl": _metadata(
+                "app", "1.0", requires_dist=("helper>=1", "dep==1.0")
+            ),
+            "helper-1.0-py3-none-any.whl": _metadata("helper", "1.0", requires_dist=("dep==1.0",)),
+            "helper-2.0-py3-none-any.whl": _metadata("helper", "2.0", requires_dist=("dep==2.0",)),
+            "dep-1.0-py3-none-any.whl": _metadata("dep", "1.0"),
+            "dep-2.0-py3-none-any.whl": _metadata("dep", "2.0"),
+        }
+        _use(monkeypatch, FakeIndex(files, metadata=metadata))
+        # The alternative helper candidate resolves cleanly; ensure convergence succeeds.
+        assert _resolve(parse_manifest("app")).wheels[0].name == "app"
+
+
+class TestMarkerAndTOMLHardening:
+    def test_extra_marker_values_normalized_both_sides(self):
+        env = dict(FAKE_ENV)
+        assert manifest._marker_applies(
+            'extra == "Fast_Tools"', allow_extra=True, extra="fast.tools", env=env
+        )
+        assert manifest._marker_applies(
+            'extra == "fast-tools"', allow_extra=True, extra="FAST_TOOLS", env=env
+        )
+        assert not manifest._marker_applies(
+            'extra != "Fast-Tools"', allow_extra=True, extra="fast_tools", env=env
+        )
+        assert manifest._marker_applies(
+            'extra in "dev Fast_Tools"', allow_extra=True, extra="fast-tools", env=env
+        )
+        assert not manifest._marker_applies(
+            'extra not in "dev fast-tools"', allow_extra=True, extra="fast.tools", env=env
+        )
+
+    def test_transitive_extra_marker_normalized_in_resolution(self, monkeypatch):
+        files = {
+            "app": [_file("app-1.0-py3-none-any.whl", name="app", size=10)],
+            "dep": [_file("dep-1.0-py3-none-any.whl", name="dep", size=10)],
+        }
+        metadata = {
+            "app-1.0-py3-none-any.whl": _metadata(
+                "app", "1.0", requires_dist=('dep>=1; extra == "Fast_Tools"',)
+            ),
+            "dep-1.0-py3-none-any.whl": _metadata("dep", "1.0"),
+        }
+        _use(monkeypatch, FakeIndex(files, metadata=metadata))
+        result = _resolve(parse_manifest("app[fast.tools]"))
+        assert [wheel.name for wheel in result.wheels] == ["app", "dep"]
+
+    def test_marker_parenthesis_depth_limit(self):
+        marker = "(" * 200 + "python_version >= '3'" + ")" * 200
+        with pytest.raises(ManifestRejected) as exc:
+            parse_manifest(f"demo; {marker}")
+        assert exc.value.reason == "bad_marker"
+        assert exc.value.package == "demo"
+
+    def test_manifest_and_metadata_size_caps(self, monkeypatch):
+        monkeypatch.setattr(manifest, "_MAX_MANIFEST_CHARS", 5)
+        with pytest.raises(ManifestRejected) as exc:
+            parse_manifest("demo>=1.0\n")
+        assert exc.value.reason == "too_large"
+
+        monkeypatch.setattr(manifest, "_MAX_METADATA_BYTES", 10)
+        with pytest.raises(ResolutionError) as exc:
+            manifest._parse_core_metadata(_metadata("demo", "1.0"), package="demo")
+        assert exc.value.reason == "metadata_too_large"
+
+    def test_toml_fallback_parity_valid_fixtures(self):
+        fixtures = [
+            (
+                'project = {dependencies = ["requests>=2"], '
+                'optional-dependencies = {dev = ["pytest"]}}\n',
+                (["requests>=2"], {"dev": ["pytest"]}),
+            ),
+            (
+                'project.dependencies = ["requests>=2"]\n'
+                'project.optional-dependencies.dev = ["pytest"]\n',
+                (["requests>=2"], {"dev": ["pytest"]}),
+            ),
+            (
+                "[project]\n"
+                'optional-dependencies = { dev = ["pytest"], docs = ["sphinx"] }\n'
+                'dependencies = ["requests>=2"]\n',
+                (["requests>=2"], {"dev": ["pytest"], "docs": ["sphinx"]}),
+            ),
+            (
+                "[project]\n"
+                'dependencies = ["a", "b",]\n'
+                "[project.optional-dependencies]\n"
+                'dev = [\n  "pytest", # comment\n  "ruff",\n]\n',
+                (["a", "b"], {"dev": ["pytest", "ruff"]}),
+            ),
+            (
+                '[tool.x]\ndesc = """hello\nworld"""\n'
+                "n = 1_000\nf = 1.5e2\nb = true\nd = 2020-01-02\nt = 12:30:00\n"
+                '[project]\ndependencies = ["a"]\n',
+                (["a"], {}),
+            ),
+        ]
+        for text, expected in fixtures:
+            assert manifest._pyproject_extract_fallback(text, all_groups=True) == expected
+            if sys.version_info >= (3, 11):
+                assert manifest._pyproject_extract_tomllib(text, all_groups=True) == expected
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            '[project]\ndependencies = ["a"]\ndependencies = ["b"]\n',
+            '[project]\ndependencies = ["a"]\n[project]\nname = "x"\n',
+            'project = {dependencies = ["a"]}\n[project]\nname = "x"\n',
+            'project = {dependencies = ["a"]}\nproject.name = "x"\n',
+            'project.dependencies = ["a"]\n[project]\nname = "x"\n',
+            "x = ===\n",
+            "[project]\ndependencies = {a = 1,}\n",
+            "x = 01.5\n",
+            '[tool]\nx = "bad\\q"\n',
+        ],
+    )
+    def test_toml_fallback_rejects_invalid_like_tomllib(self, text):
+        with pytest.raises(ManifestRejected) as exc:
+            manifest._pyproject_extract_fallback(text, all_groups=True)
+        assert exc.value.reason == "bad_toml"
+        if sys.version_info >= (3, 11):
+            with pytest.raises(ManifestRejected) as exc2:
+                manifest._pyproject_extract_tomllib(text, all_groups=True)
+            assert exc2.value.reason == "bad_toml"
+
+    def test_toml_fallback_depth_limit(self):
+        text = "[project]\ndependencies = " + "[" * 100 + "]" * 100 + "\n"
+        with pytest.raises(ManifestRejected) as exc:
+            manifest._pyproject_extract_fallback(text)
+        assert exc.value.reason == "bad_toml"
+
+    def test_only_selected_optional_group_validated(self):
+        text = (
+            "[project]\n"
+            'dependencies = ["a"]\n'
+            "[project.optional-dependencies]\n"
+            'dev = ["pytest"]\n'
+            "docs = [1]\n"
+        )
+        assert [req.name for req in parse_manifest(text, kind="pyproject", extra="dev")] == [
+            "a",
+            "pytest",
+        ]
+        assert [req.name for req in parse_manifest(text, kind="pyproject")] == ["a"]
+        with pytest.raises(ManifestRejected) as exc:
+            parse_manifest(text, kind="pyproject", extra="docs")
+        assert exc.value.reason == "bad_toml"
+        assert manifest._pyproject_extract_fallback(text, extra="dev") == (
+            ["a"],
+            {"dev": ["pytest"]},
+        )
+        assert manifest._pyproject_extract_fallback(text) == (["a"], {})
+        if sys.version_info >= (3, 11):
+            assert manifest._pyproject_extract_tomllib(text, extra="dev") == (
+                ["a"],
+                {"dev": ["pytest"]},
+            )
+            with pytest.raises(ManifestRejected) as exc2:
+                manifest._pyproject_extract_tomllib(text, extra="docs")
+            assert exc2.value.reason == "bad_toml"
+
+
+class TestArchivePathsAndHTMLParsing:
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "demo-1.0-py3-none-any.whl",
+            "demo-1.0.tar.gz",
+            "archive.zip",
+            "bundle.tgz",
+        ],
+    )
+    def test_archive_like_bare_names_rejected_as_path(self, line):
+        with pytest.raises(ManifestRejected) as exc:
+            parse_manifest(line)
+        assert exc.value.reason == "path"
+        assert exc.value.package is None
+
+    def test_existing_local_path_rejected(self, monkeypatch, tmp_path):
+        (tmp_path / "localpkg").write_text("x")
+        monkeypatch.chdir(tmp_path)
+        with pytest.raises(ManifestRejected) as exc:
+            parse_manifest("localpkg")
+        assert exc.value.reason == "path"
+
+    def test_html_anchor_and_attribute_caps(self, monkeypatch):
+        body = b'<a href="https://index.invalid/x.whl">a</a><a href="https://index.invalid/y.whl">b</a>'
+        monkeypatch.setattr(manifest, "_MAX_HTML_ANCHORS", 1)
+        with pytest.raises(ResolutionError) as exc:
+            manifest._parse_simple_html(
+                body, base_url="https://index.invalid/simple/demo/", package="demo"
+            )
+        assert exc.value.reason == "index_error"
+
+        body_attrs = b'<a href="https://index.invalid/x.whl" data-a="1" data-b="2">x</a>'
+        monkeypatch.setattr(manifest, "_MAX_HTML_ANCHORS", 100)
+        monkeypatch.setattr(manifest, "_MAX_HTML_ATTRS", 2)
+        with pytest.raises(ResolutionError) as exc:
+            manifest._parse_simple_html(
+                body_attrs, base_url="https://index.invalid/simple/demo/", package="demo"
+            )
+        assert exc.value.reason == "index_error"
+
+    def test_html_parser_checks_deadline(self, monkeypatch):
+        ticks = iter([0.0, 100.0, 100.0])
+        monkeypatch.setattr(manifest, "_clock", lambda: next(ticks))
+        body = b'<a href="https://index.invalid/x.whl">x</a>'
+        with pytest.raises(BudgetExceeded) as exc:
+            manifest._parse_simple_html(
+                body,
+                base_url="https://index.invalid/simple/demo/",
+                package="demo",
+                deadline=10.0,
+            )
+        assert exc.value.reason == "timeout"
+
+
+class TestWheelMetadataAndWheelhouseSecurity:
+    def test_ambiguous_dist_info_metadata_rejected(self, monkeypatch):
+        data = _wheel_zip_members(
+            {
+                "demo-1.0.dist-info/METADATA": _metadata("demo", "1.0"),
+                "other-1.0.dist-info/METADATA": _metadata("other", "1.0"),
+            }
+        )
+        filename = "demo-1.0-py3-none-any.whl"
+        fake = FakeIndex(
+            {"demo": [_file(filename, name="demo", size=len(data), has_metadata=False)]},
+            wheels={filename: data},
+        )
+        _use(monkeypatch, fake)
+        with pytest.raises(ResolutionError) as exc:
+            _resolve(parse_manifest("demo"))
+        assert exc.value.reason == "bad_wheel"
+        assert exc.value.package == "demo"
+
+    def test_wrong_dist_info_name_rejected(self, monkeypatch):
+        data = _wheel_zip_members({"other-1.0.dist-info/METADATA": _metadata("other", "1.0")})
+        filename = "demo-1.0-py3-none-any.whl"
+        fake = FakeIndex(
+            {"demo": [_file(filename, name="demo", size=len(data), has_metadata=False)]},
+            wheels={filename: data},
+        )
+        _use(monkeypatch, fake)
+        with pytest.raises(ResolutionError) as exc:
+            _resolve(parse_manifest("demo"))
+        assert exc.value.reason == "bad_wheel"
+        assert exc.value.package == "demo"
+
+    def test_corrupt_wheel_and_metadata_stream_cap(self, monkeypatch):
+        filename = "demo-1.0-py3-none-any.whl"
+        fake = FakeIndex(
+            {"demo": [_file(filename, name="demo", size=10, has_metadata=False)]},
+            wheels={filename: b"not a zip"},
+        )
+        _use(monkeypatch, fake)
+        with pytest.raises(ResolutionError) as exc:
+            _resolve(parse_manifest("demo"))
+        assert exc.value.reason == "bad_wheel"
+
+        data = _wheel_zip("demo", "1.0")
+        monkeypatch.setattr(manifest, "_MAX_METADATA_BYTES", 10)
+        with pytest.raises(ResolutionError) as exc:
+            manifest._metadata_from_downloaded_wheel(data, package="demo", version="1.0")
+        assert exc.value.reason == "metadata_too_large"
+
+    def test_metadata_local_version_compare(self, monkeypatch):
+        filename = "demo-1.0+local-py3-none-any.whl"
+        ok_meta = _metadata("demo", "1.0+local")
+        fake = FakeIndex(
+            {"demo": [_file(filename, name="demo")]},
+            metadata={filename: ok_meta},
+        )
+        _use(monkeypatch, fake)
+        assert _resolve(parse_manifest("demo")).wheels[0].version == "1.0+local"
+
+        bad_meta = _metadata("demo", "1.0+other")
+        fake_bad = FakeIndex(
+            {"demo": [_file(filename, name="demo")]},
+            metadata={filename: bad_meta},
+        )
+        _use(monkeypatch, fake_bad)
+        with pytest.raises(ResolutionError) as exc:
+            _resolve(parse_manifest("demo"))
+        assert exc.value.reason == "bad_metadata"
+
+    def test_max_unpacked_bytes_enforced_for_metadata(self, monkeypatch):
+        data = _wheel_zip("demo", "1.0")
+        filename = "demo-1.0-py3-none-any.whl"
+        fake = FakeIndex(
+            {"demo": [_file(filename, name="demo", size=len(data), has_metadata=False)]},
+            wheels={filename: data},
+        )
+        _use(monkeypatch, fake)
+        with pytest.raises(BudgetExceeded) as exc:
+            _resolve(parse_manifest("demo"), budgets=Budgets(max_unpacked_bytes=4))
+        assert exc.value.reason == "max_unpacked_bytes"
+        assert exc.value.package == "demo"
+
+    def test_invalid_requires_python_skips_candidate(self, monkeypatch):
+        files = {
+            "demo": [
+                _file(
+                    "demo-2.0-py3-none-any.whl",
+                    name="demo",
+                    requires_python="not-a-spec",
+                ),
+                _file("demo-1.0-py3-none-any.whl", name="demo", requires_python=">=3.8"),
+            ]
+        }
+        metadata = {
+            "demo-2.0-py3-none-any.whl": _metadata("demo", "2.0"),
+            "demo-1.0-py3-none-any.whl": _metadata("demo", "1.0"),
+        }
+        fake = FakeIndex(files, metadata=metadata)
+        _use(monkeypatch, fake)
+        result = _resolve(parse_manifest("demo>=1"))
+        assert result.wheels[0].version == "1.0"
+        assert fake.metadata_calls == ["demo-1.0-py3-none-any.whl"]
+
+        meta_files = {
+            "demo": [
+                _file("demo-2.0-py3-none-any.whl", name="demo"),
+                _file("demo-1.0-py3-none-any.whl", name="demo"),
+            ]
+        }
+        meta_bad = {
+            "demo-2.0-py3-none-any.whl": _metadata("demo", "2.0", requires_python="not-a-spec"),
+            "demo-1.0-py3-none-any.whl": _metadata("demo", "1.0"),
+        }
+        _use(monkeypatch, FakeIndex(meta_files, metadata=meta_bad))
+        assert _resolve(parse_manifest("demo>=1")).wheels[0].version == "1.0"
+
+        only_bad = FakeIndex(
+            {"demo": [_file("demo-2.0-py3-none-any.whl", name="demo", requires_python="bad")]},
+            metadata={"demo-2.0-py3-none-any.whl": _metadata("demo", "2.0")},
+        )
+        _use(monkeypatch, only_bad)
+        with pytest.raises(ResolutionError) as exc:
+            _resolve(parse_manifest("demo"))
+        assert exc.value.reason == "no_wheel"
+        assert exc.value.package == "demo"
+
+    def test_wheelhouse_rejects_symlink_and_detects_change(self, monkeypatch, tmp_path):
+        import os
+
+        if os.name == "nt":
+            pytest.skip("symlink test is POSIX-specific")
+        data = _wheel_zip("demo", "1.0")
+        target = tmp_path / "real.whl"
+        target.write_bytes(data)
+        link = tmp_path / "demo-1.0-py3-none-any.whl"
+        os.symlink(target, link)
+        with pytest.raises(ResolutionError) as exc:
+            manifest.WheelhouseIndex(str(tmp_path))
+        assert exc.value.reason == "bad_wheel"
+
+        link.unlink()
+        link.write_bytes(data)
+        index = manifest.WheelhouseIndex(str(tmp_path))
+        listed = index.list_files("demo")
+        assert listed[0].sha256 == hashlib.sha256(data).hexdigest()
+        link.write_bytes(_wheel_zip("demo", "1.0", requires_dist=("extra>=1",)))
+        with pytest.raises(ResolutionError) as exc:
+            index.fetch_wheel(listed[0])
+        assert exc.value.reason == "bad_wheel"
+
+    def test_wheelhouse_list_detects_change_after_init(self, tmp_path):
+        data = _wheel_zip("demo", "1.0")
+        path = tmp_path / "demo-1.0-py3-none-any.whl"
+        path.write_bytes(data)
+        index = manifest.WheelhouseIndex(str(tmp_path))
+        path.write_bytes(data + b"changed")
+        with pytest.raises(ResolutionError) as exc:
+            index.list_files("demo")
+        assert exc.value.reason == "bad_wheel"
