@@ -1927,16 +1927,16 @@ class TestPrereleaseYankedAndBacktracking:
             {
                 "demo": [
                     _file("demo-2.0-py3-none-any.whl", name="demo"),
-                    _file("demo-1.0rc1-py3-none-any.whl", name="demo"),
+                    _file("demo-1.5rc1-py3-none-any.whl", name="demo"),
                 ]
             },
             metadata={
                 "demo-2.0-py3-none-any.whl": _metadata("demo", "2.0", requires_python=">=99"),
-                "demo-1.0rc1-py3-none-any.whl": _metadata("demo", "1.0rc1"),
+                "demo-1.5rc1-py3-none-any.whl": _metadata("demo", "1.5rc1"),
             },
         )
         _use(monkeypatch, stable_unusable)
-        assert _resolve(parse_manifest("demo>=1")).wheels[0].version == "1.0rc1"
+        assert _resolve(parse_manifest("demo>=1")).wheels[0].version == "1.5rc1"
 
     def test_yanked_allowed_only_for_exact_pin(self, monkeypatch):
         filenames = [

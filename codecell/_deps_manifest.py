@@ -779,12 +779,6 @@ def _parse_requirement_text(
             package=_egg_name(left) or source_package,
             reason="url",
         )
-    if _looks_like_path(left):
-        raise ManifestRejected(
-            f"local path requirement refused: {left}",
-            package=source_package,
-            reason="path",
-        )
     if "@" in left:
         m = _DIRECT_URL_RE.match(left)
         if not m:
@@ -807,6 +801,12 @@ def _parse_requirement_text(
             reason = "url"
         raise ManifestRejected(
             f"direct reference refused ({reason}): {left}", package=name, reason=reason
+        )
+    if _looks_like_path(left):
+        raise ManifestRejected(
+            f"local path requirement refused: {left}",
+            package=source_package,
+            reason="path",
         )
     m = _REQ_RE.match(left)
     if not m:
