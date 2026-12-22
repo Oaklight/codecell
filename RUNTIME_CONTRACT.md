@@ -1056,3 +1056,71 @@ requested:
   pywin32>=300 -> (skipped: marker sys_platform == ?win32?)
 transitive: idna==3.7 (idna-3.7-py3-none-any.whl)
 ```
+
+## 13. Dependency manifests (#44)
+
+Dependency input is data, not instructions. `parse_manifest` accepts only
+PEP 508 requirements and two manifest shapes: `requirements.txt` text and
+`pyproject.toml` text (`[project].dependencies` plus one named
+`[project.optional-dependencies]` group). Everything that could change where
+code comes from or what runs at install time is refused with
+`ManifestRejected` and a `.package`/`.reason` pair:
+
+| Refused form | Reason code |
+|---|---|
+| direct URLs (`name @ https://...`, bare URLs) | `url` |
+| VCS (`git+`, `hg+`, `svn+`, `bzr+`) | `vcs` |
+| local paths, `file:`, editable installs | `path`, `editable` |
+| nested `-r`/`-c` files | `nested_file` |
+| index options (`-i`, `--index-url`, `--extra-index-url`, `-f`, `--find-links`, `--no-index`, `--trusted-host`) | `index_option` |
+| any other option (`--pre`, `-U`, stray `--hash`) | `option` |
+| malformed requirement, specifier, or `--hash` digest | `bad_requirement` |
+| invalid or unknown marker variable | `bad_marker` |
+| invalid or unsupported TOML | `bad_toml` |
+
+Markers are evaluated against the current interpreter; entries whose marker is
+false are dropped. Names and extras are normalised per PEP 503/PEP 685.
+`extra` comparisons in markers normalise both sides, including `in`/`not in`.
+Hashes are accepted only as trailing `--hash=sha256|sha384|sha512:...` options
+on a requirement and all three algorithms are enforced: index-advertised
+digests filter candidates, and when a pinned algorithm is not advertised the
+wheel is downloaded to hash and verify it. Manifest and metadata size caps,
+marker nesting depth, and TOML nesting depth are bounded; an oversized manifest
+is rejected with reason `too_large`.
+
+`resolve` is wheel-only and never installs or executes package code. It uses
+one index (`index_url`, PyPI by default; HTTPS for public hosts, plain HTTP only
+for localhost/127.0.0.1/::1; the index URL rejects userinfo, query, fragment,
+and private hosts). Every fetch URL — from JSON, HTML anchors, or a redirect —
+is validated before opening: HTTPS for public hosts, HTTP only for loopback,
+and no `file:`/`ftp:`/`data:`/private/loopback/link-local hosts; redirects
+follow the same policy, so a CDN redirect to another HTTPS host is allowed.
+It reads PEP 691 JSON or PEP 503 HTML with a linear bounded HTML parser (anchor
+and attribute caps, deadline checks), uses PEP 658 metadata when exposed and
+verifies the bytes against the advertised digest; a missing or mismatched
+digest falls back to downloading the wheel. Wheel downloads are clamped to
+`_MAX_WHEEL_BYTES`, metadata bytes count against `max_download_bytes`, and the
+install deadline is passed to HTTP reads and parsers. No sdist is fetched or
+built. Candidates are filtered by PEP 425 tags for the current
+interpreter/platform (CPython including free-threaded `cpXYt` ABI, PyPy ABI tags,
+manylinux down to the `manylinux_2_5` floor, musllinux only when the running
+interpreter uses musl, macOS 10.4 floor, Windows, pure `py3-none-any`), numeric
+PEP 427 build tags, and by `Requires-Python` (index field and metadata; an
+invalid specifier skips that candidate). Yanked files are ignored unless an
+exact pin selects them; prereleases are excluded unless a specifier mentions
+one or only prereleases remain. `Requires-Dist` is resolved transitively with
+extras and markers using bounded backtracking and conflict-driven candidate
+narrowing (fixed backtrack and step limits, scaled with `max_packages`);
+incompatible constraints raise `ResolutionError(reason="conflict")`, missing or
+incompatible wheels raise `ResolutionError(reason="no_wheel")`. `Budgets` caps
+package count, download bytes (including PEP 658 metadata), unpacked metadata
+bytes (`max_unpacked_bytes`), and total resolution time; overruns raise
+`BudgetExceeded`. `offline_wheelhouse` resolves only from regular local `*.whl`
+files (symlinks refused; files opened with `O_NOFOLLOW`, size and digest
+re-checked after reading, changes raise `ResolutionError(reason="bad_wheel")`)
+and performs no network access. Wheel METADATA extraction requires exactly one
+matching `*.dist-info/METADATA`, streams with a byte cap, and converts
+zip/zlib/runtime errors to `ResolutionError(reason="bad_wheel")`. The index
+layer is injectable (`Index` protocol with `list_files`/`fetch_metadata`/
+`fetch_wheel`; methods may accept an optional `deadline` keyword), so unit tests
+run with a fake index and no network.
