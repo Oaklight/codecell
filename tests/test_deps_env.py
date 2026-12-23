@@ -27,8 +27,8 @@ from pathlib import Path
 
 import pytest
 
-import codecell._deps_env as deps_env
-from codecell._deps_env import (
+import codecell.deps._deps_env as deps_env
+from codecell.deps._deps_env import (
     _CACHE_KEY_HEX,
     EnvironmentCache,
     _cache_key,
@@ -43,8 +43,8 @@ from codecell._deps_env import (
     _zip_member_parts,
     default_cache_root,
 )
-from codecell._deps_integrity import read_entry_manifest, write_entry_manifest
-from codecell._deps_types import (
+from codecell.deps._deps_integrity import read_entry_manifest, write_entry_manifest
+from codecell.deps._deps_types import (
     BudgetExceeded,
     Budgets,
     DependencyError,

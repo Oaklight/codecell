@@ -20,7 +20,11 @@ test = ["pytest>=7.0.0"]
 Repository = "https://github.com/Oaklight/codecell"
 Issues = "https://github.com/Oaklight/codecell/issues"
 
+[tool.setuptools]
+package-dir = {"" = "src"}
+
 [tool.setuptools.packages.find]
+where = ["src"]
 include = ["codecell*"]
 
 [tool.setuptools.dynamic]
@@ -40,7 +44,7 @@ select = ["E", "F", "W", "I", "UP", "B", "SIM"]
 python-version = "3.10"
 
 [tool.ty.src]
-include = ["codecell"]
+include = ["src/codecell"]
 
 [tool.ty.rules]
 unresolved-import = "ignore"

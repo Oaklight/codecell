@@ -73,7 +73,7 @@ discarded `stderr`.
 
 **Transport.** Newline-delimited UTF-8 JSON over the child's `stdin` (main → child) and
 `stdout` (child → main). Exactly one JSON object per line, no pretty-printing. Frames are
-encoded by `codecell._wire`: tool `args`, `kwargs` and result `value` use the codec in §5.
+encoded by `codecell.ipc._wire`: tool `args`, `kwargs` and result `value` use the codec in §5.
 
 The **host protocol channel** is owned by the trusted supervisor process (#21). The
 supervisor inherits the parent's protocol pipes on fds 0/1, relocates duplicates to the first
@@ -84,7 +84,7 @@ fallback case brings the close-fd hazard back. The supervisor runs no user code.
 relocated host descriptors are non-inheritable (`os.dup2(..., inheritable=False)`), so a
 spawned grandchild cannot acquire them through `close_fds=False`.
 
-The supervisor starts a separate **executor** process (``codecell._ipc_executor``) with
+The supervisor starts a separate **executor** process (``codecell.ipc._ipc_executor``) with
 `stdin/stdout/stderr=PIPE` and `close_fds=True`; the executor inherits only those pipes to
 the supervisor, never the host protocol fds. On start the executor relocates its data pipes
 above 256 and redirects its own fds 0/1 to `os.devnull` before running user code. It
@@ -103,7 +103,7 @@ the only process that writes host frames: `out`, `call`, and exactly one supervi
 becomes a host frame. `done.stdout` is still `""`; output travels in `out` frames.
 
 The internal channel carries relayed call/result JSON payloads without decoding and
-re-encoding codec tags; each side decodes them exactly once with `codecell._wire`. This
+re-encoding codec tags; each side decodes them exactly once with `codecell.ipc._wire`. This
 preserves the codec error paths in §4 (for example an unhashable tagged set argument is
 still answered with `error_kind: "codec"` by the host).
 
@@ -375,7 +375,7 @@ inherited handle on Windows; an empty payload yields EOF and `None` leaves fd 0
 on `os.devnull`. On Windows fd 0 is switched to binary mode so bytes are not
 newline-translated. One launcher (`_launcher_command`) starts both the
 supervisor and the executor. It removes cwd entries from `sys.path`, imports
-everything `main()` needs (`ctypes`, `resource` or `msvcrt`, `codecell._runtime`)
+everything `main()` needs (`ctypes`, `resource` or `msvcrt`, `codecell.runtime._runtime`)
 before any other code runs, and only then calls `main`, so a workspace
 containing a shadowing `codecell`, `ctypes`, or `resource` module cannot break
 or hijack either process. The executor restores the original `sys.path`
@@ -409,7 +409,7 @@ value cannot cross the wire is not reported as a tool failure.
 
 ## 5. Result codec
 
-`codecell._wire` encodes both directions, so a value sent by the child and returned by the
+`codecell.ipc._wire` encodes both directions, so a value sent by the child and returned by the
 caller round-trips to the same type.
 
 - JSON-native values pass through: `str`, `int`, `float`, `bool`, `None`, lists, and
@@ -550,7 +550,7 @@ side reaches across the wire.
 
 ## 10. Dependency environments (epic #43, #45)
 
-This section covers `codecell._deps_env` (`EnvironmentCache`). It does not
+This section covers `codecell.deps._deps_env` (`EnvironmentCache`). It does not
 change the execution contract in §2–§7. codecell provisions disposable virtual
 environments for caller-declared dependencies and never modifies the host
 interpreter or its site-packages.
@@ -805,7 +805,7 @@ issues.
 
 ## 11. Dependency environments: configuration and integrity
 
-Status: the configuration and integrity module `codecell._deps_integrity` is
+Status: the configuration and integrity module `codecell.deps._deps_integrity` is
 implemented for epic #43 / #47 and is wired into the runtime in §14. The
 configuration is sealed by `configure_dependencies`/`get_dependency_config`
 and `verify_codecell_files` runs before dependency provisioning; the other
@@ -1031,7 +1031,7 @@ table.
 
 ## 12. Dependency environment description (#46)
 
-`codecell._deps_describe` renders the execution environment from the running
+`codecell.deps._deps_describe` renders the execution environment from the running
 interpreter and, when given, a `ResolvedSet`. The functions are pure: no
 network, no installs, no side effects, deterministic ordering, ASCII output.
 
@@ -1355,7 +1355,7 @@ isolation belongs to the 0.4 container/namespace backend.
 
 ## 15. Admission control and concurrency limits (#54)
 
-Status: implemented in `codecell._admission` and wired into both
+Status: implemented in `codecell.runtime._admission` and wired into both
 `SubprocessRuntime` and `IpcSubprocessRuntime`; tests are CI-only and were not
 run locally. Admission control is **advisory**: it bounds how many executions
 and dependency provisioning runs this process starts at once and reserves

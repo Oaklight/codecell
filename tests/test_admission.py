@@ -16,9 +16,9 @@ from pathlib import Path
 import pytest
 
 import codecell
-import codecell._admission as admission
-import codecell._deps_runtime as deps_runtime
-import codecell._runtime as runtime_module
+import codecell.deps._deps_runtime as deps_runtime
+import codecell.runtime._admission as admission
+import codecell.runtime._runtime as runtime_module
 from codecell import (
     AdmissionConfig,
     AdmissionRejected,
@@ -30,7 +30,7 @@ from codecell import (
     configure_dependencies,
     get_admission_config,
 )
-from codecell._admission import (
+from codecell.runtime._admission import (
     ExecutionMeasurement,
     acquire_execution,
     acquire_provisioning,

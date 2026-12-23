@@ -75,7 +75,7 @@ class ResolvedWheel:
 
     ``url`` is the URL the resolver's index reported for the wheel.  Offline
     wheelhouse resolution records the local file path there; networked
-    provisioning uses it with :class:`~codecell._deps_env.NetworkWheelSource`.
+    provisioning uses it with :class:`~codecell.deps._deps_env.NetworkWheelSource`.
     It is not part of :meth:`ResolvedSet.spec_hash` so cached wheel sets stay
     keyed by content, not by mirror location.
     """

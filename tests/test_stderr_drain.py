@@ -8,7 +8,7 @@ import time
 import pytest
 
 from codecell import IpcSubprocessRuntime, NullValidator
-from codecell._runtime import MAX_OUTPUT_BYTES, TRUNCATION_MARKER
+from codecell.runtime._runtime import MAX_OUTPUT_BYTES, TRUNCATION_MARKER
 
 
 @pytest.fixture
@@ -105,7 +105,7 @@ def test_newline_separates_unterminated_stderr_from_traceback(runtime):
 
 
 def test_merge_stderr_cases():
-    from codecell._runtime import HEAD_DROPPED_MARKER, _merge_stderr
+    from codecell.runtime._runtime import HEAD_DROPPED_MARKER, _merge_stderr
 
     # Fits: head, separator, tail.
     assert _merge_stderr("a", False, "Traceback") == "a\nTraceback"

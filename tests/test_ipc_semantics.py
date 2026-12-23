@@ -147,7 +147,7 @@ def test_name_is_main(kind):
 
 
 def test_protocol_mismatch_is_reported(monkeypatch):
-    import codecell._runtime as runtime_module
+    import codecell.runtime._runtime as runtime_module
 
     monkeypatch.setattr(runtime_module, "PROTOCOL_VERSION", 2)
     result = IpcSubprocessRuntime(NullValidator("python")).execute("print('never')")
@@ -269,13 +269,13 @@ def test_timedelta_roundtrip_is_exact(runtime):
     result = runtime.execute(code, namespace={"echo": echo}, timeout=15)
     assert result.stdout.strip() == "True"
 
-    from codecell._wire import dumps, loads
+    from codecell.ipc._wire import dumps, loads
 
     assert loads(dumps(big)) == big
 
 
 def test_wire_codec_unit_cases():
-    from codecell._wire import dumps, loads
+    from codecell.ipc._wire import dumps, loads
 
     shaped = {"$codecell": "set", "value": [1]}
     assert loads(dumps(shaped)) == shaped

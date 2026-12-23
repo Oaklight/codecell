@@ -119,7 +119,7 @@ result = runtime.execute(
 # stdout: "7 7\n"
 ```
 
-Arguments and results share a JSON codec (`codecell._wire`). JSON-native values pass
+Arguments and results share a JSON codec (`codecell.ipc._wire`). JSON-native values pass
 through, and `datetime`, `date`, `time`, `timedelta`, `Decimal`, `UUID`, `Path`, `set`,
 `frozenset`, `bytes`, and `bytearray` round-trip through tagged objects. Anything else
 raises `CodecError` (a `TypeError` subclass) instead of being reported as a tool failure.

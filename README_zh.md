@@ -118,7 +118,7 @@ result = runtime.execute(
 # stdout: "7 7\n"
 ```
 
-参数和返回值共用一套 JSON 编解码（`codecell._wire`）。JSON 原生类型原样通过，`datetime`、`date`、`time`、`timedelta`、`Decimal`、`UUID`、`Path`、`set`、`frozenset`、`bytes` 和 `bytearray` 通过带标签的对象往返。其他类型会抛出 `CodecError`（`TypeError` 的子类），而不会被报告为工具失败。参数和返回值编码后上限为 1 MiB；`stdout`/`stderr` 各自仍然上限 64 KiB。每个帧都带 `protocol: 1`，版本不一致时调用会失败并给出可操作的错误信息。
+参数和返回值共用一套 JSON 编解码（`codecell.ipc._wire`）。JSON 原生类型原样通过，`datetime`、`date`、`time`、`timedelta`、`Decimal`、`UUID`、`Path`、`set`、`frozenset`、`bytes` 和 `bytearray` 通过带标签的对象往返。其他类型会抛出 `CodecError`（`TypeError` 的子类），而不会被报告为工具失败。参数和返回值编码后上限为 1 MiB；`stdout`/`stderr` 各自仍然上限 64 KiB。每个帧都带 `protocol: 1`，版本不一致时调用会失败并给出可操作的错误信息。
 
 ## 依赖环境
 

@@ -8,8 +8,8 @@ import types
 
 import pytest
 
-from codecell import _deps_describe as deps_describe
-from codecell._deps_types import Requirement, ResolvedSet, ResolvedWheel
+from codecell.deps import _deps_describe as deps_describe
+from codecell.deps._deps_types import Requirement, ResolvedSet, ResolvedWheel
 
 _HEADER = (
     "interpreter: implementation=cpython version=3.12.3 "

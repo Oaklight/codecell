@@ -337,8 +337,8 @@ while a JSON-able `dict` returns `{'a': 1}`.
 
 ## 12. Dependency environments: configuration and cache integrity (#47)
 
-Status: implemented in `codecell._deps_integrity` for epic #43 and wired into
-the runtime by `codecell._deps_runtime` (§14 of `RUNTIME_CONTRACT.md`);
+Status: implemented in `codecell.deps._deps_integrity` for epic #43 and wired into
+the runtime by `codecell.deps._deps_runtime` (§14 of `RUNTIME_CONTRACT.md`);
 tests are CI-only and were not run locally. `configure_dependencies` seals
 the configuration once per process (first dependency use defaults to one
 `load_config()` call), and dependency provisioning calls
@@ -369,7 +369,7 @@ package tampering, not a prevention boundary against a same-uid attacker.
 
 ## 13. Admission control and concurrency limits (#54)
 
-Status: implemented in `codecell._admission` and wired into both runtimes;
+Status: implemented in `codecell.runtime._admission` and wired into both runtimes;
 tests are CI-only and were not run locally. Admission control is an
 **advisory** throughput and reservation mechanism. It is not a memory, CPU,
 or disk quota, and it does not expand the isolation boundary in sections 1
@@ -377,7 +377,7 @@ and 10.
 
 | Surface | Grade | Mechanism and residual |
 |---|---|---|
-| Concurrent execution and provisioning caps | ENFORCED (API) | One process-wide thread-safe gate in `codecell._admission` checks `max_concurrent`, weighted `capacity_units`, optional bounded queue (`max_queued`), and `wait_timeout` before workspace creation, lease acquisition, provisioning, or spawn. Refusal raises a picklable `AdmissionRejected` with `.reason` and `.estimated_units`; no process, workspace, lease, or cache entry is created. `max_provision` separately bounds concurrent dependency provisioning; its permit is acquired before workspace creation, so a provisioning refusal also creates no workspace. This is a per-process API cap: another process, a monkeypatched module, or a same-uid attacker can ignore it; it is not enforced by the OS |
+| Concurrent execution and provisioning caps | ENFORCED (API) | One process-wide thread-safe gate in `codecell.runtime._admission` checks `max_concurrent`, weighted `capacity_units`, optional bounded queue (`max_queued`), and `wait_timeout` before workspace creation, lease acquisition, provisioning, or spawn. Refusal raises a picklable `AdmissionRejected` with `.reason` and `.estimated_units`; no process, workspace, lease, or cache entry is created. `max_provision` separately bounds concurrent dependency provisioning; its permit is acquired before workspace creation, so a provisioning refusal also creates no workspace. This is a per-process API cap: another process, a monkeypatched module, or a same-uid attacker can ignore it; it is not enforced by the OS |
 | Sealed admission configuration | ENFORCED (API) | `configure_admission`/`get_admission_config` freeze `AdmissionConfig` after one snapshot of `CODECELL_*` variables and validate types/ranges in deterministic field order; a second configure call raises `ConfigurationSealedError`. Error messages preview at most 64 characters of a rejected value. Residual: a same-uid process can bypass a frozen dataclass with `object.__setattr__` or monkeypatch the module before startup |
 | Payload-based reservation and EWMA adaptation | ADVISORY | The estimate uses ASCII-aware code length, stdin bytes, parsed requirement count, and finite positive timeout, then scales by a per-workload EWMA of measured/payload ratios. Overflow to a non-finite total is treated as infinite and rejected as `budget`, never as a free estimate; a payload above capacity is also `budget`, while a factor-driven estimate above capacity is clamped to `capacity_units` so a heavy class is serialized instead of locked out. It never resolves wheels or touches the network. Actual measured wall/CPU/RSS can exceed the reservation; `capacity_units` is an accounting bound, not a memory quota. Measurement defaults to a process-wide `RUSAGE_CHILDREN` delta taken from a post-provisioning baseline immediately before spawn (approximate under concurrency, provisioning children excluded) and falls back to wall time; pre-spawn failures feed no EWMA; hook/measurement failures are ignored so they never fail `execute()` |
 | Memory, CPU, disk, and process-count bounds | NOT ENFORCED | Admission only limits concurrent codecell executions and provisions an advisory estimate. An admitted child can still consume unbounded memory, CPU, disk, and processes; hard per-process bounds require rlimits (#30) and the 0.4 container/namespace backend. `timeout` remains the only kill bound on execution time |

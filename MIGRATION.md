@@ -39,5 +39,5 @@ runtime.execute("search(query='x')", namespace={"search": search})
 
 Every frame carries `protocol: 1`; a custom protocol implementation must send it and
 reject other versions. Tool calls accept positional and keyword arguments, and arguments
-and results use the `codecell._wire` codec. Unencodable values raise `CodecError` (a
+and results use the `codecell.ipc._wire` codec. Unencodable values raise `CodecError` (a
 `TypeError` subclass) rather than reporting a successful tool call as failed.
