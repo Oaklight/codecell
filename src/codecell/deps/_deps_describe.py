@@ -1,7 +1,7 @@
 """Describe the execution environment to callers (#46).
 
 The description is generated at runtime from the real interpreter and, when
-given, a :class:`~codecell._deps_types.ResolvedSet`.  It is pure data: no
+given, a :class:`~codecell.deps._deps_types.ResolvedSet`.  It is pure data: no
 network access, no installs, no side effects.
 
 Text format (``format_version: 1``) produced by :func:`describe_environment`:

@@ -12,7 +12,7 @@ import time
 
 import pytest
 
-import codecell._runtime as runtime_module
+import codecell.runtime._runtime as runtime_module
 from codecell import (
     MAX_INPUT_BYTES,
     IpcSubprocessRuntime,
@@ -420,7 +420,7 @@ class TestIpcExecutionContext:
         assert json.loads(result.stdout) == json.loads(plain.stdout)
 
     def test_malformed_env_in_init_frame_fails_the_init(self):
-        from codecell._runtime import _bootstrap_command
+        from codecell.runtime._runtime import _bootstrap_command
 
         init = {
             "type": "init",
@@ -443,8 +443,8 @@ class TestIpcExecutionContext:
         assert "env" in done["stderr"]
 
     def test_oversize_init_frame_is_refused_cleanly(self):
-        from codecell._ipc_bootstrap import _MAX_INIT_LINE_CHARS
-        from codecell._runtime import _bootstrap_command
+        from codecell.ipc._ipc_bootstrap import _MAX_INIT_LINE_CHARS
+        from codecell.runtime._runtime import _bootstrap_command
 
         line = json.dumps(
             {

@@ -11,7 +11,7 @@ import time
 
 import pytest
 
-import codecell._runtime as runtime_module
+import codecell.runtime._runtime as runtime_module
 from codecell import (
     MAX_OUTPUT_BYTES,
     CodeResult,
@@ -19,9 +19,9 @@ from codecell import (
     NullValidator,
     ToolError,
 )
-from codecell._ipc_bootstrap import _StreamingStdout
-from codecell._runtime import TRUNCATION_MARKER
-from codecell._wire import CodecError, clip_utf8, loads
+from codecell.ipc._ipc_bootstrap import _StreamingStdout
+from codecell.ipc._wire import CodecError, clip_utf8, loads
+from codecell.runtime._runtime import TRUNCATION_MARKER
 
 # Overall timeouts below are generous on purpose: they only bound the test, and
 # the assertions never depend on the child starting within a fixed time.

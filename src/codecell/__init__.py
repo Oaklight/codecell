@@ -14,20 +14,16 @@ Quick start::
     print(result.stdout)  # "3\\n"
 """
 
-from ._admission import (
-    AdmissionConfig,
-    AdmissionRejected,
-    configure_admission,
-    get_admission_config,
-)
-from ._deps_runtime import (
+from ._errors import ToolError
+from ._types import CodeResult
+from .deps._deps_runtime import (
     ConfigurationSealedError,
     configure_dependencies,
     describe_environment,
     describe_for_tool_description,
     get_dependency_config,
 )
-from ._deps_types import (
+from .deps._deps_types import (
     BudgetExceeded,
     DependencyError,
     DepsConfig,
@@ -36,8 +32,14 @@ from ._deps_types import (
     OfflineMiss,
     ResolutionError,
 )
-from ._errors import ToolError
-from ._runtime import (
+from .ipc._wire import MAX_TOOL_VALUE_BYTES, PROTOCOL_VERSION, CodecError
+from .runtime._admission import (
+    AdmissionConfig,
+    AdmissionRejected,
+    configure_admission,
+    get_admission_config,
+)
+from .runtime._runtime import (
     MAX_INPUT_BYTES,
     MAX_OUTPUT_BYTES,
     BaseRuntime,
@@ -47,8 +49,6 @@ from ._runtime import (
     Validator,
     truncate,
 )
-from ._types import CodeResult
-from ._wire import MAX_TOOL_VALUE_BYTES, PROTOCOL_VERSION, CodecError
 
 __version__ = "0.4.0"
 

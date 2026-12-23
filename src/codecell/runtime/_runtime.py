@@ -25,20 +25,19 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
-from ._admission import acquire_execution, acquire_provisioning
-from ._deps_runtime import (
+from .._types import CodeResult
+from ..deps._deps_runtime import (
     lease_dependency_environment,
     parse_dependency_manifest,
 )
-from ._ipc_bootstrap import (
+from ..ipc._ipc_bootstrap import (
     _block_sigpipe_in_thread,
     _get_dumpable,
     _launcher_command,
     _set_dumpable,
     _validate_env,
 )
-from ._types import CodeResult
-from ._wire import (
+from ..ipc._wire import (
     MAX_TOOL_VALUE_BYTES,
     PROTOCOL_VERSION,
     CodecError,
@@ -46,6 +45,7 @@ from ._wire import (
     dumps,
     loads,
 )
+from ._admission import acquire_execution, acquire_provisioning
 
 # Maximum bytes kept for stdout / stderr to prevent memory exhaustion.
 MAX_OUTPUT_BYTES = 65_536  # 64 KB
@@ -364,10 +364,10 @@ def _non_dumpable_parent() -> Iterator[None]:
 def _bootstrap_command(executor: str | None = None) -> list[str]:
     """Run the IPC bootstrap from the parent's own package tree.
 
-    ``python -m codecell._ipc_bootstrap`` resolves ``codecell`` from the
+    ``python -m codecell.ipc._ipc_bootstrap`` resolves ``codecell`` from the
     child's cwd and ``PYTHONPATH``, which can point at a different
     checkout than the one the parent imported.  Pinning the parent's
-    package root keeps both sides on the same protocol and codec, and the
+    package directory keeps both sides on the same protocol and codec, and the
     shared launcher keeps cwd entries off ``sys.path`` for the supervisor's
     whole life (it runs no user code).
 
@@ -377,8 +377,10 @@ def _bootstrap_command(executor: str | None = None) -> list[str]:
     still runs on the parent's interpreter.
     """
     if executor is None:
-        return _launcher_command("_ipc_bootstrap", forward_path=False)
-    return _launcher_command("_ipc_bootstrap", forward_path=False, args=("--executor", executor))
+        return _launcher_command("ipc._ipc_bootstrap", forward_path=False)
+    return _launcher_command(
+        "ipc._ipc_bootstrap", forward_path=False, args=("--executor", executor)
+    )
 
 
 def _pin_pidfd(pid: int) -> int | None:
@@ -417,7 +419,7 @@ def _signal_group(proc: subprocess.Popen[Any], sig: int) -> None:
 
     On Windows the IPC supervisor is the direct child; terminating it makes
     the OS close its Job Object and kill the executor tree when the Job
-    Object API worked (``codecell._ipc_bootstrap``).
+    Object API worked (``codecell.ipc._ipc_bootstrap``).
     """
     if _IS_POSIX:
         with contextlib.suppress(OSError):
@@ -1592,7 +1594,7 @@ class IpcSubprocessRuntime(BaseRuntime):
     **execution lifecycle**: wire framing and ordering, blocking until
     a call is answered, stdout capture, output truncation, and killing
     the child.  Tool arguments may be positional or keyword; arguments
-    and results use the codec in :mod:`codecell._wire`.
+    and results use the codec in :mod:`codecell.ipc._wire`.
 
     Benefits over in-process ``exec()``:
         - Crash isolation: a segfault or an uncaught exception cannot take
@@ -1623,7 +1625,7 @@ class IpcSubprocessRuntime(BaseRuntime):
     The wire protocol (``init`` / ``call`` / ``result`` / ``out`` /
     ``done``), its error semantics, and the backend compliance checklist
     are specified in ``RUNTIME_CONTRACT.md``, which is the single source of
-    truth.  The bootstrap module docstring in ``codecell/_ipc_bootstrap.py``
+    truth.  The bootstrap module docstring in ``codecell/ipc/_ipc_bootstrap.py``
     repeats a summary and is not authoritative.
 
     Usage::
@@ -1661,7 +1663,7 @@ class IpcSubprocessRuntime(BaseRuntime):
             code: Source code to execute.
             namespace: Mapping of name -> callable.  These are callable
                 from the subprocess code via IPC back to the main process.
-                Arguments and results use the codec in :mod:`codecell._wire`;
+                Arguments and results use the codec in :mod:`codecell.ipc._wire`;
                 an unencodable value raises :class:`codecell.CodecError` at
                 the call site.
             timeout: Maximum wall-clock seconds before kill, including time

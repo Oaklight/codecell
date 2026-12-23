@@ -253,7 +253,7 @@ class TestIpcProtocolChannel:
         assert result.stderr.strip() == "boom"
 
     def test_high_fd_relocation_respects_limit(self, monkeypatch):
-        from codecell import _ipc_bootstrap
+        from codecell.ipc import _ipc_bootstrap
 
         monkeypatch.setattr(_ipc_bootstrap, "_fd_limit", lambda: 16)
         fd = os.dup(1)
@@ -264,7 +264,7 @@ class TestIpcProtocolChannel:
             os.close(moved)
 
     def test_high_fd_relocation_is_non_inheritable(self, monkeypatch):
-        from codecell import _ipc_bootstrap
+        from codecell.ipc import _ipc_bootstrap
 
         monkeypatch.setattr(_ipc_bootstrap, "_fd_limit", lambda: 64)
         fd = os.dup(1)

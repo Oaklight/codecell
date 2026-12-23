@@ -12,7 +12,7 @@ from __future__ import annotations
 import ast
 import sys
 
-from .._runtime import Validator
+from ..runtime._runtime import Validator
 
 # Import allow-list: modules suited to computation (advisory, not a capability restriction).
 ALLOWED_IMPORTS: frozenset[str] = frozenset(

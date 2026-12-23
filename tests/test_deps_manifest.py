@@ -12,14 +12,14 @@ from dataclasses import replace
 
 import pytest
 
-import codecell._deps_manifest as manifest
-from codecell._deps_manifest import (
+import codecell.deps._deps_manifest as manifest
+from codecell.deps._deps_manifest import (
     IndexFile,
     _InterpreterInfo,
     parse_manifest,
     resolve,
 )
-from codecell._deps_types import (
+from codecell.deps._deps_types import (
     BudgetExceeded,
     Budgets,
     ManifestRejected,

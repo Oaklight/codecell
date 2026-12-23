@@ -8,8 +8,8 @@ Configuration
 -------------
 
 ``configure_dependencies(**overrides)`` calls
-:func:`codecell._deps_integrity.load_config` once and seals the resulting
-:class:`~codecell._deps_types.DepsConfig` for the life of the process.  A
+:func:`codecell.deps._deps_integrity.load_config` once and seals the resulting
+:class:`~codecell.deps._deps_types.DepsConfig` for the life of the process.  A
 second call raises :class:`ConfigurationSealedError` (both a
 ``DependencyError`` and a ``RuntimeError``).  If no call is made, the first
 dependency operation calls ``load_config()`` with no overrides once.  Later
@@ -23,7 +23,7 @@ For each caller manifest the cache keeps
 normalised manifest text, kind, extra, and the running interpreter's
 implementation, version, platform, ABI/SOABI, libc, free-threaded flag, and
 PyPy ABI facts.  The file records the serialized
-:class:`~codecell._deps_types.ResolvedSet` plus ``created`` and ``last_used``
+:class:`~codecell.deps._deps_types.ResolvedSet` plus ``created`` and ``last_used``
 timestamps and obeys the same idle and absolute TTLs as cached environments
 (``entry_idle_ttl`` / ``cache_ttl``).  Online resolution writes it atomically
 after a lease is obtained, preserving the existing ``created`` timestamp when
@@ -31,7 +31,7 @@ a valid entry for the same key is rewritten; offline lookups read it, ignore
 and remove expired, oversized, deeply nested, or malformed entries, and lease
 the cached environment without any network attempt.  A configured local
 wheelhouse is used as the offline fallback when the index has no entry; a
-wheelhouse resolution failure raises :class:`~codecell._deps_types.OfflineMiss`
+wheelhouse resolution failure raises :class:`~codecell.deps._deps_types.OfflineMiss`
 with the resolution error as its cause.
 """
 
@@ -119,7 +119,7 @@ def configure_dependencies(**overrides: object) -> DepsConfig:
 
     Args:
         **overrides: Configuration values passed to
-            :func:`codecell._deps_integrity.load_config`.  Explicit values
+            :func:`codecell.deps._deps_integrity.load_config`.  Explicit values
             override ``CODECELL_*`` environment variables.
 
     Returns:

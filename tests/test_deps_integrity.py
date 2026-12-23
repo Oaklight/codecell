@@ -19,8 +19,8 @@ from pathlib import Path
 
 import pytest
 
-from codecell import _deps_integrity as integrity
-from codecell._deps_integrity import (
+from codecell.deps import _deps_integrity as integrity
+from codecell.deps._deps_integrity import (
     MANIFEST_NAME,
     UNVERIFIABLE,
     VERIFIED,
@@ -36,7 +36,7 @@ from codecell._deps_integrity import (
     verify_codecell_files,
     write_entry_manifest,
 )
-from codecell._deps_types import Budgets, DepsConfig, IntegrityError
+from codecell.deps._deps_types import Budgets, DepsConfig, IntegrityError
 
 _POSIX_ONLY = pytest.mark.skipif(
     os.name != "posix", reason="POSIX ownership, mode, and symlink semantics"

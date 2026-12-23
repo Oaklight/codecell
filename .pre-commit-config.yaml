@@ -11,7 +11,7 @@ repos:
       - id: ty
         name: ty check
         description: Type check codecell/ with ty.
-        entry: ty check codecell/
+        entry: ty check src/codecell/
         language: system
         pass_filenames: false
         require_serial: true

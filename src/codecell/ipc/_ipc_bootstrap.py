@@ -5,7 +5,7 @@ trusted **supervisor**.  The supervisor owns the host protocol channel (fds
 0/1 on start), speaks protocol v1 to the parent, and runs no user code.
 
 The supervisor starts a separate **executor** process
-(``codecell._ipc_executor``) for the user's code and relays between the two.
+(``codecell.ipc._ipc_executor``) for the user's code and relays between the two.
 The executor inherits only pipes to the supervisor (stdin/stdout/stderr of
 the Popen; ``close_fds=True``), never the host protocol descriptors.  After
 executor start those data pipes are relocated above 256 and fds 0/1 are
@@ -17,7 +17,7 @@ disposable venv interpreter.  The supervisor keeps running on the parent's
 own interpreter (it imports codecell and owns the host protocol), while the
 executor is started with that interpreter.  The launcher loads the parent's
 ``codecell`` package through an explicit ``importlib.util.spec_from_file_location``
-package spec instead of inserting the parent's package root at
+package spec instead of inserting the parent's package directory at
 ``sys.path[0]``: stdlib modules and the venv's site-packages keep their normal
 precedence during bootstrap, while codecell modules still come from the parent
 tree.  The interpreter path travels only as the supervisor's own command-line
@@ -75,7 +75,7 @@ Captured stdout streams in bounded ``out`` frames (flushed per line, per
 once it has sent more than ``MAX_OUTPUT_BYTES``.  An error ``result`` may
 carry ``error_type`` and ``error_message``; the stub then raises
 :class:`codecell.ToolError`.  Frames without them still work.  Values are
-encoded by :mod:`codecell._wire`; an unencodable argument or result raises
+encoded by :mod:`codecell.ipc._wire`; an unencodable argument or result raises
 ``CodecError`` rather than being reported as a tool failure.  A child-side
 call lock serializes calls from user threads.
 
@@ -540,7 +540,7 @@ class _StreamingStdout(io.TextIOBase):
     ``sys.stdout`` and the output so far must still reach the caller.
     The limit counts UTF-8 bytes.  After more than ``limit`` bytes were
     sent the rest is dropped.  A character cut by the limit is sent as
-    U+FFFD (see :func:`codecell._wire.clip_utf8`).  Writing a non-``str``
+    U+FFFD (see :func:`codecell.ipc._wire.clip_utf8`).  Writing a non-``str``
     raises ``TypeError`` and leaves the buffer untouched.
     """
 
@@ -630,8 +630,8 @@ def _launcher_command(
     ``sys.path``, preimports the standard-library modules ``main`` needs
     (``ctypes``, ``resource``, ``msvcrt``, ``importlib.util``), and then loads
     the ``codecell`` package from the caller's own package tree with an
-    explicit ``spec_from_file_location`` spec.  The package root is never
-    inserted on ``sys.path``, so a host site-packages sibling cannot shadow
+    explicit ``spec_from_file_location`` spec.  The package directory is
+    never inserted on ``sys.path``, so a host site-packages sibling cannot shadow
     stdlib or the dependency venv's site-packages during bootstrap.  The
     original path is passed to ``main`` when *forward_path* is set so the
     executor can restore it right before user code runs; nothing is added to
@@ -644,7 +644,11 @@ def _launcher_command(
     executor.  Extra command-line *args* are appended after the ``-c`` script
     and arrive in ``sys.argv[1:]``.
     """
-    package_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    # This file is ``<package>/ipc/_ipc_bootstrap.py``; its package directory
+    # is two levels up.  Deriving it from ``__file__`` keeps the launcher
+    # working for a source tree (``src/codecell``), an editable install, and
+    # a regular wheel install without assuming a repository layout.
+    package_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     # tokenize/linecache: the executor formats tracebacks after the path is restored.
     preimports = ["ctypes", "importlib.util", "tokenize", "linecache"]
     preimports += ["ctypes.wintypes", "msvcrt"] if os.name == "nt" else ["resource"]
@@ -660,7 +664,7 @@ def _launcher_command(
         "    except Exception:",
         "        pass",
         "import importlib.util",
-        f"_pkg_dir = os.path.join({package_root!r}, 'codecell')",
+        f"_pkg_dir = {package_dir!r}",
         "_spec = importlib.util.spec_from_file_location(",
         "    'codecell', os.path.join(_pkg_dir, '__init__.py'),",
         "    submodule_search_locations=[_pkg_dir],",
@@ -671,7 +675,7 @@ def _launcher_command(
         "sys.modules['codecell'] = _pkg",
         "_spec.loader.exec_module(_pkg)",
         f"from codecell.{module} import main",
-        "import codecell._runtime",
+        "import codecell.runtime._runtime",
         "main(_path)" if forward_path else "main()",
     ]
     return [executable or sys.executable, "-c", "\n".join(lines), *args]
@@ -683,9 +687,9 @@ def _executor_command(executable: str | None = None) -> list[str]:
     *executable* overrides the interpreter (used for a leased dependency
     environment); the launcher still loads codecell from the supervisor's own
     package tree through the controlled package spec, without putting the
-    package root on ``sys.path``.
+    package directory on ``sys.path``.
     """
-    return _launcher_command("_ipc_executor", forward_path=True, executable=executable)
+    return _launcher_command("ipc._ipc_executor", forward_path=True, executable=executable)
 
 
 def _executor_from_argv(argv: Sequence[str]) -> str | None:
@@ -1147,7 +1151,7 @@ def main(executor: str | None = None) -> None:
     raw_stdin = init.get("stdin")
     stdin_b64: str | None = raw_stdin if isinstance(raw_stdin, str) else None
 
-    from ._runtime import MAX_OUTPUT_BYTES
+    from ..runtime._runtime import MAX_OUTPUT_BYTES
 
     job: Any | None = None
     job_covers_self = False

@@ -6,7 +6,7 @@ immutable-after-startup pattern as ``configure_dependencies``:
 
 - :func:`configure_admission` reads ``CODECELL_*`` variables once and seals a
   frozen :class:`AdmissionConfig`.  A second call raises
-  :class:`~codecell._deps_runtime.ConfigurationSealedError`.
+  :class:`~codecell.deps._deps_runtime.ConfigurationSealedError`.
 - :func:`get_admission_config` returns the sealed config.  If
   :func:`configure_admission` was never called, the first admission operation
   loads and seals the defaults from one environment snapshot; later
@@ -46,7 +46,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields
 
-from ._deps_runtime import ConfigurationSealedError
+from ..deps._deps_runtime import ConfigurationSealedError
 
 __all__ = [
     "AdmissionConfig",

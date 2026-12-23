@@ -1,6 +1,6 @@
 """Executor process: runs user code with no host protocol descriptor.
 
-The supervisor (``codecell._ipc_bootstrap``) starts this module in a child
+The supervisor (``codecell.ipc._ipc_bootstrap``) starts this module in a child
 process with stdin/stdout/stderr pipes between the two.  Those pipes carry
 only the internal data protocol (``kind`` frames: ``init`` and ``result``
 from the supervisor, ``out``/``call``/``final`` from the executor).  The
@@ -31,7 +31,7 @@ import traceback
 from collections.abc import Callable
 from typing import Any
 
-from ._errors import ToolError
+from .._errors import ToolError
 from ._ipc_bootstrap import (
     _MAX_INIT_LINE_CHARS,
     INTERNAL_PROTOCOL_VERSION,
@@ -172,7 +172,7 @@ def main(restore_path: list[str] | None = None) -> None:
             )
             return
 
-    from ._runtime import MAX_OUTPUT_BYTES
+    from ..runtime._runtime import MAX_OUTPUT_BYTES
 
     captured_stdout = _StreamingStdout(send_to_main, MAX_OUTPUT_BYTES)
     sys.stdout = captured_stdout

@@ -288,7 +288,7 @@ def test_executor_is_non_dumpable_and_supervisor_fds_are_denied(runtime, tmp_pat
 def test_parent_is_non_dumpable_only_while_executing(runtime, tmp_path):
     if os.geteuid() == 0:
         pytest.skip("root can inspect non-dumpable /proc entries")
-    from codecell._ipc_bootstrap import _get_dumpable
+    from codecell.ipc._ipc_bootstrap import _get_dumpable
 
     before = _get_dumpable()
     marker = str(tmp_path / "parent")
@@ -317,7 +317,7 @@ def test_parent_is_non_dumpable_only_while_executing(runtime, tmp_path):
 
 @_LINUX_ONLY
 def test_set_non_dumpable_failure_warns(monkeypatch):
-    from codecell import _ipc_bootstrap
+    from codecell.ipc import _ipc_bootstrap
 
     monkeypatch.setattr(_ipc_bootstrap, "_set_dumpable", lambda value: False)
     with pytest.warns(RuntimeWarning, match="PR_SET_DUMPABLE"):
@@ -326,8 +326,8 @@ def test_set_non_dumpable_failure_warns(monkeypatch):
 
 @_LINUX_ONLY
 def test_non_dumpable_parent_is_refcounted_and_restored():
-    from codecell._ipc_bootstrap import _get_dumpable
-    from codecell._runtime import _non_dumpable_parent
+    from codecell.ipc._ipc_bootstrap import _get_dumpable
+    from codecell.runtime._runtime import _non_dumpable_parent
 
     before = _get_dumpable()
     with _non_dumpable_parent():

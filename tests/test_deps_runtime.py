@@ -25,11 +25,11 @@ from pathlib import Path
 
 import pytest
 
-import codecell._deps_env as deps_env
-import codecell._deps_manifest as deps_manifest
-import codecell._deps_runtime as deps_runtime
-import codecell._ipc_bootstrap as ipc_bootstrap
-import codecell._runtime as runtime_module
+import codecell.deps._deps_env as deps_env
+import codecell.deps._deps_manifest as deps_manifest
+import codecell.deps._deps_runtime as deps_runtime
+import codecell.ipc._ipc_bootstrap as ipc_bootstrap
+import codecell.runtime._runtime as runtime_module
 from codecell import (
     ConfigurationSealedError,
     IpcSubprocessRuntime,
@@ -42,13 +42,13 @@ from codecell import (
     describe_for_tool_description,
     get_dependency_config,
 )
-from codecell._deps_env import (
+from codecell.deps._deps_env import (
     NetworkWheelSource,
     _resolved_matches_runtime,
 )
-from codecell._deps_integrity import UNVERIFIABLE, VERIFIED, IntegrityError
-from codecell._deps_manifest import WheelhouseIndex
-from codecell._deps_types import (
+from codecell.deps._deps_integrity import UNVERIFIABLE, VERIFIED, IntegrityError
+from codecell.deps._deps_manifest import WheelhouseIndex
+from codecell.deps._deps_types import (
     BudgetExceeded,
     DependencyError,
     ResolutionError,
@@ -1002,10 +1002,13 @@ def test_concurrent_configure_dependencies_seals_one_winner(tmp_path):
 def test_launcher_loads_codecell_by_spec_without_inserting_package_root(monkeypatch, tmp_path):
     fake_root = tmp_path / "site-packages"
     pkg = fake_root / "codecell"
-    pkg.mkdir(parents=True)
+    (pkg / "ipc").mkdir(parents=True)
+    (pkg / "runtime").mkdir(parents=True)
     (pkg / "__init__.py").write_text("", encoding="utf-8")
-    (pkg / "_runtime.py").write_text("", encoding="utf-8")
-    (pkg / "_probe.py").write_text(
+    (pkg / "ipc" / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "runtime" / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "runtime" / "_runtime.py").write_text("", encoding="utf-8")
+    (pkg / "ipc" / "_probe.py").write_text(
         "def main():\n"
         "    import json, sys\n"
         "    print(json.dumps({\"package\": __import__('codecell').__file__,"
@@ -1015,8 +1018,8 @@ def test_launcher_loads_codecell_by_spec_without_inserting_package_root(monkeypa
     (fake_root / "json.py").write_text(
         "raise RuntimeError('host site-packages shadow imported')\n", encoding="utf-8"
     )
-    monkeypatch.setattr(ipc_bootstrap, "__file__", str(pkg / "__init__.py"))
-    command = ipc_bootstrap._launcher_command("_probe", forward_path=False)
+    monkeypatch.setattr(ipc_bootstrap, "__file__", str(pkg / "ipc" / "_ipc_bootstrap.py"))
+    command = ipc_bootstrap._launcher_command("ipc._probe", forward_path=False)
     script = command[2]
     assert "sys.path.insert(0" not in script
     assert "spec_from_file_location" in script

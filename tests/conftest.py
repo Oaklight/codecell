@@ -11,7 +11,7 @@ from collections.abc import Iterator
 
 import pytest
 
-import codecell._admission as admission
+import codecell.runtime._admission as admission
 
 _ADMISSION_ENV = (
     "CODECELL_MAX_CONCURRENT",
