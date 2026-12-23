@@ -28,7 +28,7 @@ jobs:
 
       - name: Verify version matches package
         run: |
-          PKG_VER=$(python -c "import re; m=re.search(r'__version__\s*=\s*\"(.+?)\"', open('codecell/__init__.py').read()); print(m.group(1))")
+          PKG_VER=$(python -c "import re; m=re.search(r'__version__\s*=\s*\"(.+?)\"', open('src/codecell/__init__.py').read()); print(m.group(1))")
           echo "Package version: $PKG_VER"
           echo "Requested version: ${{ inputs.version }}"
           [ "$PKG_VER" = "${{ inputs.version }}" ] || \
